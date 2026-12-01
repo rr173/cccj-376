@@ -34,6 +34,37 @@ node --test tests/            # 运行测试（Node 内置 test runner）
 | 续期接受与迁移并发时只按一个主体给一次承诺 | `acceptRenewal` 依次判定：期间早于生效月 → 原主体；接受时刻早于迁移创建 → 原主体；否则 → 新主体。一次调用只生成一条接受记录 |
 | 同一接受号重试返回原答 | `acceptIdempotency`（`acceptId::subscriptionId`），重放返回 `replayed: true` 与原答复 |
 
+### 补助合并结账（新增）
+
+会员一次结清属于自己的多张付款请求（可跨结算主体）。每张账单可指定一个模拟补助池并给出补助金额，其余由会员自付。金额单位仍为**分**。
+
+| 规则 | 实现 |
+| --- | --- |
+| 运营方可设立模拟补助池：结算主体 + 可用金额 + 任选限定项目 | `POST /api/billing-subjects/:id/subsidy-pools`、`POST /api/subsidy-pools` |
+| 补助池必须匹配原付款请求的收款主体及项目限制 | `_poolError`：`POOL_SUBJECT_MISMATCH` / `POOL_PROJECT_MISMATCH` |
+| 申请提供结账号、会员、模拟渠道、≥2 张付款请求，可为每张指定池与金额 | `createSettlement`；`paymentChannel` 必须提供 |
+| 至少一张账单为纯自付，整单须同时含补助与自付 | `selfPayTotal > 0`，否则 400 |
+| 开单即锁定全部付款请求与所需补助额度，有效期 10 分钟 | 账款置 `LOCKED`；池 `lockedAmount +=` 补助额；`expiresAt = asOf + 10min` |
+| 任一账单不合格/已付/被占用或任一池余额不足 → 整单不占用 | 先全量校验再提交，失败时不改任何状态 |
+| 同一结账号重送同一申请返回原单，账单顺序无关；换内容冲突 | `_sig` 按 `requestId` 排序比对；`SETTLEMENT_NO_CONFLICT` |
+| 等待付款期间其他结账与单笔支付都不能占用这些付款请求 | `payCharge` 遇到 `LOCKED` → `PAYMENT_REQUEST_OCCUPIED`；结账校验同样拒绝 |
+| 到账前取消或到期即释放全部占用；截止时刻即到期 | `cancelSettlement` / `_expireSettlement`；`asOf >= expiresAt` 即过期 |
+| 过期后的可用余额与可结账资格立即反映给调用方 | 所有读取/写入入口先执行 `_refreshSettlements`（惰性到期） |
+| 有效期内到账：全部账单一次结清，各按原收款主体入账 | `_completeSettlement`；账单 `PAID`、补助占用转 `usedAmount` |
+| 结账详情可查同一笔现金回执及各账单补助/自付明细 | `GET /api/settlements/:id` 的 `cashReceipt`、`bills[].subsidyAmount/selfPayAmount` |
+| 模拟渠道以结账号、渠道、唯一外部流水、实付总额通知成功 | `POST /api/settlements/:id/pay`；`PAYMENT_CHANNEL_MISMATCH` / `PAYMENT_AMOUNT_MISMATCH` |
+| 每张结账单的有效成功通知只对应一笔外部扣款，重送沿用同一流水 | 已付款重送同流水幂等；换流水 `PAYMENT_REF_REUSED` |
+| 流水号在合并结账与单笔支付之间不得复用 | `externalRefIndex` + `_findExternalRefOwner` 双向校验 |
+| 取消/到期后收到成功通知：整笔自付款原路退回，保留关联回执 | `_receiveLateCash`；生成迟到扣款回执 + 原路退款回执，`lateCash` |
+| 迟到扣款不影响已释放的账单与补助池 | 迟到路径只记回执，不回写 `charge.status` / 池额度 |
+| 重复通知不再次入账或退款 | 同流水重放返回同一 `lateCash`；另一流水 `SETTLEMENT_ALREADY_CLOSED` |
+| 财务通过既有退款入口全额退回合并结账中的一张账单 | `POST /api/charges/:id/refund` → 内部走 `refundSettlementBill` |
+| 补助回原池、自付沿原结账单渠道及现金流水退款，回执可定位账单 | 退款回执带 `billId/chargeId/settlementId`；另有补助回池回执 |
+| 重试返回同一退款结果 | `settlementBillRefunds` 按 `chargeId` 缓存，`replayed: true` |
+| 退款只影响该账单；各主体账目每笔只计一次 | 退款按账单主体记一次；`ledger` 的 `settlementBills` 按账单分别计入收支 |
+
+> 交错语义：`createSettlement` / `cancelSettlement` / `paySettlement` 每次调用都先按当前时钟推进过期，再按调用时的状态判定。因此“取消 vs 到期 vs 到账”的任意交错，结果都与“以 `asOf` 排序后依次处理”一致（例如截止时刻到账视为到期后的迟到扣款）。
+
 ### 迁移生效月与期间口径
 
 - 月度账期：`coverage = { from: 'YYYY-MM', to: 'YYYY-MM' }`
@@ -62,7 +93,12 @@ node --test tests/            # 运行测试（Node 内置 test runner）
 | GET | `/api/receipts/:id` | 单条回执 |
 | GET | `/api/refunds?subjectId=&chargeId=` | 退款记录 |
 | GET | `/api/acceptances?subscriptionId=` | 续期接受记录 |
-| GET | `/api/ledger?subjectId=&projectId=&memberId=` | 主体账目汇总（开票/收款/退款/应收） |
+| GET | `/api/ledger?subjectId=&projectId=&memberId=` | 主体账目汇总（开票/收款/退款/应收/合并结账） |
+| GET | `/api/subsidy-pools?subjectId=&projectId=` | 补助池列表（含占用与可分配余额） |
+| GET | `/api/subsidy-pools/:id`、`/api/subsidy-pools/:id/balance` | 单池余额与占用明细 |
+| GET | `/api/settlements?memberId=&status=&subjectId=` | 合并结账单列表 |
+| GET | `/api/settlements/:id` | 结账详情（账单、现金回执、迟到扣款、退款） |
+| GET | `/api/settlements/:id/status` | 结账状态（含各账单状态） |
 | GET | `/api/migrations`、`/api/migrations/:id` | 迁移详情 |
 | GET | `/api/events` | 事件日志（最近 200 条） |
 
@@ -78,6 +114,11 @@ node --test tests/            # 运行测试（Node 内置 test runner）
 | POST | `/api/charges/:chargeId/refund` | 退款 |
 | POST | `/api/migrations` | 创建迁移 |
 | POST | `/api/migrations/:id/revoke` | 撤回迁移 |
+| POST | `/api/billing-subjects/:subjectId/subsidy-pools` | 为结算主体设立补助池 |
+| POST | `/api/subsidy-pools` | 同上（主体在请求体） |
+| POST | `/api/settlements` | 创建补助合并结账单（锁定占用，10 分钟有效） |
+| POST | `/api/settlements/:id/pay` | 模拟渠道到账通知（含迟到扣款原路退回） |
+| POST | `/api/settlements/:id/cancel` | 取消结账单并释放占用 |
 
 ## 请求示例
 
@@ -147,13 +188,55 @@ POST /api/charges/charge_00004/refund
 
 `channel` 与 `originalExternalRef` 为可选校验参数，一旦提供必须与原付款回执一致。
 
+对**合并结账中的账单**，同一入口执行按账单全额退款：补助回原池、自付沿原结账单渠道与现金流水退回，`refund.mode = SETTLEMENT_BILL_FULL`，重试返回同一结果。
+
+### 补助合并结账
+
+设立补助池（任选限定项目，`coveredProjectIds` 省略/空数组表示不限）：
+
+```json
+POST /api/billing-subjects/subj_new/subsidy-pools
+{ "name": "新主体·P-A 结账专用", "availableAmount": 30000, "coveredProjectIds": ["P-A"] }
+```
+
+创建结账单（每张账单的 `subsidyAmount` 可省略 = 纯自付；整个申请至少一张纯自付）：
+
+```json
+POST /api/settlements
+{
+  "settlementNo": "SET-2026-0001",
+  "memberId": "M001",
+  "paymentChannel": "wechat",
+  "asOf": "2026-10-12T00:00:00Z",
+  "charges": [
+    { "requestId": "pr_00001", "poolId": "pool_001", "subsidyAmount": 8000 },
+    { "requestId": "pr_00009", "poolId": "pool_004", "subsidyAmount": 12000 }
+  ]
+}
+```
+
+- 返回 `settlement`，其中 `status = OPEN`、`expiresAt = asOf + 10 分钟`、`selfPayTotal` 为需通知的实付总额
+- 同号重送同一申请（账单顺序可打乱）→ `200` 且 `replayed: true`；换内容 → `409 SETTLEMENT_NO_CONFLICT`
+
+到账通知：
+
+```json
+POST /api/settlements/stl_00001/pay
+{ "channel": "wechat", "externalRef": "wx-set-0001", "amount": 25000, "paidAt": "2026-10-12T00:05:00Z" }
+```
+
+- `channel` 必须等于创建时的 `paymentChannel`，`amount`（可选）必须等于 `selfPayTotal`
+- 有效期外（已取消/已到期）到达 → 记为 `lateCash`：整笔自付款原路退回并保留回执，账单与补助池不受影响
+
+查询：`GET /api/settlements/:id`、`GET /api/settlements/:id/status`、`GET /api/subsidy-pools/:id/balance`。
+
 ## 错误格式
 
 ```json
 { "error": { "code": "DUPLICATE_CHARGE", "message": "订阅 sub_001 的期间 2026-09~2026-09 已出账（charge_00004）" } }
 ```
 
-常见状态码：`400 INVALID_REQUEST`、`404 NOT_FOUND`、`409`（业务冲突，如 `DUPLICATE_MIGRATION`、`ACCEPTED_AMOUNT_LOCKED`、`REFUND_CHANNEL_MISMATCH`）。
+常见状态码：`400 INVALID_REQUEST`、`404 NOT_FOUND`、`409`（业务冲突，如 `DUPLICATE_MIGRATION`、`ACCEPTED_AMOUNT_LOCKED`、`REFUND_CHANNEL_MISMATCH`、`SUBSIDY_POOL_MISMATCH`、`SUBSIDY_POOL_INSUFFICIENT`、`PAYMENT_REQUEST_OCCUPIED`、`SETTLEMENT_NO_CONFLICT`）。
 
 ## 种子数据
 
@@ -161,6 +244,12 @@ POST /api/charges/charge_00004/refund
 | --- | --- |
 | `subj_old` | 原结算主体·公益基金会 |
 | `subj_new` | 新结算主体·区教育发展中心 |
+
+| 补助池 | 主体 | 可用金额 | 项目限制 |
+| --- | --- | --- | --- |
+| `pool_001` | `subj_old` | 1000.00 元 | 不限 |
+| `pool_002` | `subj_old` | 500.00 元 | 仅 P-A |
+| `pool_003` | `subj_new` | 1000.00 元 | 不限 |
 
 | 成员 | 订阅 | 项目 | 周期 | 起始 |
 | --- | --- | --- | --- | --- |
@@ -176,6 +265,6 @@ POST /api/charges/charge_00004/refund
 ```
 server/app.js       领域逻辑 + 路由（Platform.handle 可直接在测试中调用）
 server/index.js     HTTP 启动入口
-scripts/demo.js     固定时钟端到端演示
-tests/              node:test 测试
+scripts/demo.js     固定时钟端到端演示（含补助合并结账）
+tests/              node:test 测试（platform / edge / settlement）
 ```

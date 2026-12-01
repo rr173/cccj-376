@@ -34,6 +34,16 @@ const ST_PARTIAL = 'PARTIALLY_PAID';
 const ST_PAID = 'PAID';
 const ST_REFUNDED = 'REFUNDED';
 const ST_PARTIAL_REFUNDED = 'PARTIALLY_REFUNDED';
+// 被合并结账占用（等待付款）的账款：既不可被其他结账/单笔支付占用
+const ST_LOCKED = 'LOCKED';
+
+const SETTLEMENT_OPEN = 'OPEN';
+const SETTLEMENT_PAID = 'PAID';
+const SETTLEMENT_EXPIRED = 'EXPIRED';
+const SETTLEMENT_CANCELLED = 'CANCELLED';
+
+// 合并结账占用有效期为 10 分钟（截止时刻即视为到期）
+const SETTLEMENT_TTL_MS = 10 * 60 * 1000;
 
 class ApiError extends Error {
   constructor(status, code, message) {
@@ -98,6 +108,13 @@ class Platform {
     this.migrations = new Map();
     this.acceptances = new Map(); // acceptId -> acceptance
     this.acceptIdempotency = new Map(); // `${acceptId}::${subscriptionId}` -> acceptance
+
+    // 补助合并结账
+    this.subsidyPools = new Map(); // poolId -> pool
+    this.settlements = new Map(); // settlementId -> settlement
+    this.settlementByNo = new Map(); // settlementNo -> settlement
+    this.settlementBillRefunds = new Map(); // chargeId -> { refund, receipt }
+    this.externalRefIndex = new Map(); // externalRef -> { type, id, paymentId }
 
     this._seed();
   }
@@ -207,6 +224,43 @@ class Platform {
       M003: this._seedCharge(this.s3, { period: '2026-10', amount: 15000 }).chargeId,
       M004: this._seedCharge(this.s4, { period: '2026-10', amount: 20000 }).chargeId,
     };
+
+    // 模拟补助池（初始空池，仅用于演示/测试预设；也可通过 API 创建）
+    this.seededPoolIds = {
+      oldGeneral: this._seedSubsidyPool({
+        subjectId: 'subj_old', name: '原主体·通用补助池',
+        availableAmount: 100000, coveredProjectIds: [],
+      }).poolId,
+      oldProjectA: this._seedSubsidyPool({
+        subjectId: 'subj_old', name: '原主体·P-A 专项补助池',
+        availableAmount: 50000, coveredProjectIds: ['P-A'],
+      }).poolId,
+      newGeneral: this._seedSubsidyPool({
+        subjectId: 'subj_new', name: '新主体·通用补助池',
+        availableAmount: 100000, coveredProjectIds: [],
+      }).poolId,
+    };
+  }
+
+  _seedSubsidyPool({ subjectId, name, availableAmount, coveredProjectIds }) {
+    const poolId = this.nextId('pool_', 3);
+    const pool = {
+      poolId,
+      name,
+      subjectId,
+      subjectSnapshot: this.subjectSnapshot(subjectId),
+      availableAmount,
+      initialAmount: availableAmount,
+      usedAmount: 0,
+      lockedAmount: 0,
+      refundedAmount: 0,
+      coveredProjectIds: [...coveredProjectIds],
+      active: true,
+      createdAt: this.now(),
+      _seq: ++this.seq,
+    };
+    this.subsidyPools.set(poolId, pool);
+    return pool;
   }
 
   _seedCharge(sub, { period = null, annualFrom = null, amount }) {
@@ -403,6 +457,7 @@ class Platform {
 
   _outstanding(charge) {
     if (charge.status === ST_PAID || charge.status === ST_REFUNDED) return 0;
+    if (charge.status === ST_LOCKED) return 0;
     if (charge.status === ST_PARTIAL) return charge.amount - charge.paidAmount;
     return charge.amount - charge.paidAmount;
   }
@@ -479,6 +534,945 @@ class Platform {
       }
       throw conflict('DUPLICATE_CHARGE', `订阅 ${sub.subscriptionId} 的期间 ${coverage.from}~${coverage.to} 已出账（${c.chargeId}）`);
     }
+  }
+
+  // -- 补助合并结账 -----------------------------------------------------------
+  //
+  // 会员一次结清自己的多张付款请求（可跨结算主体），每张可指定一个模拟补助池
+  // 及补助金额，其余由会员自付。核心口径：
+  //   - 开单即锁定全部付款请求所需数额 + 补助池额度，10 分钟有效；
+  //   - 任一账单不合格/已付/被占用，或任一池余额不足 → 整单不产生占用（先全量校验后提交）；
+  //   - 同一结账号（settlementNo）重送同一申请返回原单，账单顺序无关；
+  //   - 等待付款期间其他结账与单笔支付都不能占用这些付款请求；
+  //   - 取消/到期（截止时刻即到期）释放全部占用；
+  //   - 有效期内到账：全部账单一次结清，各自按原收款主体入账；
+  //   - 取消/到期后迟到的成功通知：原渠道退回整笔自付款，不回滚已释放的账单/补助池；
+  //   - 账目按“每笔一次”统计各主体实际的收款与退款。
+
+  _lockCharge(charge) {
+    charge.statusBeforeLock = charge.status;
+    charge.status = ST_LOCKED;
+    charge.lockedBySettlementId = null;
+  }
+
+  _releaseLock(charge, settlementId, fallbackStatus = ST_PENDING) {
+    if (!charge || charge.status !== ST_LOCKED) return;
+    if (settlementId && charge.lockedBySettlementId && charge.lockedBySettlementId !== settlementId) return;
+    charge.status = charge.statusBeforeLock || fallbackStatus;
+    charge.statusBeforeLock = null;
+    charge.lockedBySettlementId = null;
+  }
+
+  _chargeBlockReason(charge) {
+    if (charge.status === ST_PAID) return 'PAID';
+    if (charge.status === ST_REFUNDED) return 'REFUNDED';
+    if (charge.status === ST_PARTIAL_REFUNDED) return 'REFUNDED';
+    if (charge.status === ST_LOCKED) return 'OCCUPIED';
+    if (!charge.invoiceId) return 'NOT_INVOICED';
+    return null;
+  }
+
+  _chargesEquivalent(a, b) {
+    if (!a || !b) return false;
+    if (a.amount !== b.amount || a.fundingSubjectId !== b.fundingSubjectId) return false;
+    const pa = a.projectId || null;
+    const pb = b.projectId || null;
+    return pa === pb;
+  }
+
+  /**
+   * 校验“某补助池能否为某账单承担 amount 分”。全部用当前状态计算，
+   * 因此过期/已付款的池会立即反映在可用余额上。
+   */
+  _poolError(pool, charge, amount) {
+    if (!pool) return 'POOL_NOT_FOUND';
+    if (pool.active === false) return 'POOL_INACTIVE';
+    if (pool.subjectId !== charge.fundingSubjectId) return 'POOL_SUBJECT_MISMATCH';
+    if (pool.coveredProjectIds.length > 0 && !pool.coveredProjectIds.includes(charge.projectId)) {
+      return 'POOL_PROJECT_MISMATCH';
+    }
+    const remaining = Math.max(0, pool.availableAmount - pool.lockedAmount);
+    if (amount > remaining) return 'POOL_INSUFFICIENT_BALANCE';
+    return null;
+  }
+
+  _findExternalRefOwner(externalRef) {
+    const direct = this.externalRefIndex.get(externalRef);
+    if (direct) return direct;
+    for (const pay of this.payments.values()) {
+      if (pay.externalRef === externalRef) return { type: 'CHARGE', id: pay.chargeId, paymentId: pay.paymentId };
+    }
+    for (const st of this.settlements.values()) {
+      for (const bill of st.bills) {
+        if (bill.status === 'PAID' && bill.cashExternalRef === externalRef) {
+          return { type: 'SETTLEMENT', id: st.settlementId, paymentId: bill.paymentId };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** 规范化结账单：按付款请求（或账款）排序，使“账单顺序不影响重送判定”。 */
+  _normalizeSettlementBills(rawBills, memberId) {
+    if (!Array.isArray(rawBills) || rawBills.length < 2) {
+      throw bad('合并结账至少需要两张付款请求（charges）');
+    }
+    const used = new Set();
+    const bills = rawBills.map((raw, index) => {
+      if (!raw || typeof raw !== 'object') {
+        throw bad('charges/requests 条目必须是 {requestId|chargeId, poolId, subsidyAmount} 对象');
+      }
+      const requestId = optStr(raw, 'requestId');
+      const chargeIdIn = optStr(raw, 'chargeId');
+      if (!requestId && !chargeIdIn) {
+        throw bad('每张账单必须给出 requestId（或 chargeId）');
+      }
+      let charge;
+      if (requestId) {
+        const req = this.requests.get(requestId);
+        if (!req) throw notFound(`付款请求不存在: ${requestId}`);
+        const ids = req.chargeIds;
+        if (!ids.length) throw bad(`付款请求 ${requestId} 没有关联账款`);
+        const first = this.getCharge(ids[0]);
+        const multi = ids.length > 1 && ids.some((id) => !this._chargesEquivalent(this.charges.get(id), first));
+        if (multi) {
+          throw conflict('UNSUPPORTED_REQUEST', `付款请求 ${requestId} 含多笔不同账款，暂不支持合并结账`);
+        }
+        charge = first;
+        if (chargeIdIn && ids.includes(chargeIdIn)) {
+          charge = this.getCharge(chargeIdIn);
+        }
+      } else {
+        charge = this.getCharge(chargeIdIn);
+        if (!charge.paymentRequestId) throw bad(`账款 ${chargeIdIn} 尚无付款请求`);
+      }
+      if (used.has(charge.chargeId)) {
+        throw bad(`同一付款请求在申请中重复出现: ${charge.chargeId}`);
+      }
+      used.add(charge.chargeId);
+      if (charge.memberId !== memberId) {
+        throw conflict('MEMBER_MISMATCH', `付款请求 ${charge.paymentRequestId} 不属于会员 ${memberId}`);
+      }
+
+      const poolId = optStr(raw, 'poolId');
+      let subsidyAmount = 0;
+      let pool = null;
+      if (poolId) {
+        pool = this.subsidyPools.get(poolId);
+        if (!pool) throw notFound(`补助池不存在: ${poolId}`);
+        const rawAmount = raw.subsidyAmount;
+        if (!Number.isSafeInteger(rawAmount) || rawAmount <= 0) {
+          throw bad(`指定补助池时必须给出正整数 subsidyAmount（单位：分）`);
+        }
+        subsidyAmount = rawAmount;
+        if (subsidyAmount > charge.amount) {
+          throw bad(`账单 ${charge.chargeId} 的补助金额 ${subsidyAmount} 超过应付金额 ${charge.amount}`);
+        }
+      } else {
+        if (raw.subsidyAmount !== undefined && raw.subsidyAmount !== null &&
+          raw.subsidyAmount !== 0) {
+          throw bad(`未指定 poolId 时不能给出 subsidyAmount（账单 ${charge.chargeId}）`);
+        }
+        if (raw.poolId !== undefined && raw.poolId !== null) throw bad('poolId 不能为空');
+      }
+      const selfPayAmount = charge.amount - subsidyAmount;
+      if (subsidyAmount === 0 && selfPayAmount === 0) {
+        throw bad(`账单 ${charge.chargeId} 金额为 0，无法结账`);
+      }
+      return {
+        order: index,
+        charge,
+        requestId: charge.paymentRequestId,
+        request: this.requests.get(charge.paymentRequestId),
+        invoiceId: charge.invoiceId,
+        memberId: charge.memberId,
+        subjectId: charge.fundingSubjectId,
+        subjectSnapshot: charge.fundingSubjectSnapshot,
+        projectId: charge.projectId,
+        amount: charge.amount,
+        subsidyAmount,
+        selfPayAmount,
+        pool,
+        poolId: pool ? pool.poolId : null,
+      };
+    });
+    const sorted = [...bills].sort((a, b) => {
+      const x = a.requestId || '';
+      const y = b.requestId || '';
+      if (x < y) return -1;
+      if (x > y) return 1;
+      const cx = a.charge.chargeId;
+      const cy = b.charge.chargeId;
+      return cx < cy ? -1 : cx > cy ? 1 : 0;
+    });
+    return { bills, sorted };
+  }
+
+  /** 比较重送申请与既有结账单是否“同一申请”（顺序无关）。 */
+  _matchesSettlement(existing, incoming) {
+    if (!existing) return false;
+    if (existing._sig.length !== incoming.sorted.length) return false;
+    return incoming.sorted.every((b, i) => {
+      const prev = existing._sig[i];
+      return prev.requestId === b.requestId &&
+        (prev.poolId || null) === (b.poolId || null) &&
+        prev.subsidyAmount === b.subsidyAmount;
+    });
+  }
+
+  _expireSettlement(settlement, at) {
+    if (settlement.status !== SETTLEMENT_OPEN) return;
+    settlement.status = SETTLEMENT_EXPIRED;
+    settlement.expiredAt = at;
+    settlement.closedAt = at;
+    this._releaseSettlementLocks(settlement);
+    this.log('settlement.expired', { settlementId: settlement.settlementId, expiredAt: at });
+  }
+
+  _releaseSettlementLocks(settlement) {
+    for (const bill of settlement.bills) {
+      const charge = this.charges.get(bill.chargeId);
+      if (!charge) continue;
+      if (charge.status !== ST_LOCKED) continue;
+      if (charge.lockedBySettlementId && charge.lockedBySettlementId !== settlement.settlementId) continue;
+      this._releaseLock(charge, settlement.settlementId);
+    }
+    for (const bill of settlement.bills) {
+      if (!bill.subsidyPoolId || !bill.subsidyAmount) continue;
+      const pool = this.subsidyPools.get(bill.subsidyPoolId);
+      if (pool) {
+        pool.lockedAmount = Math.max(0, pool.lockedAmount - bill.subsidyAmount);
+      }
+    }
+  }
+
+  /** 惰性到期：所有读取路径在返回前推进过期状态。 */
+  _refreshSettlements(asOfIso) {
+    const asOf = asOfIso || this.now();
+    for (const st of this.settlements.values()) {
+      if (st.status === SETTLEMENT_OPEN && asOf >= st.expiresAt) {
+        this._expireSettlement(st, asOf);
+      }
+    }
+  }
+
+  createSubsidyPool(body = {}) {
+    const subjectId = reqStr(body, 'subjectId');
+    this.getSubject(subjectId);
+    const availableAmount = reqInt(body, 'availableAmount', { min: 0 });
+    const name = optStr(body, 'name') || null;
+    const coveredProjectIds = this._normalizeProjectScope(body.coveredProjectIds);
+    const asOf = this.at(body.asOf);
+    const poolId = this.nextId('pool_', 3);
+    const pool = {
+      poolId,
+      name,
+      subjectId,
+      subjectSnapshot: this.subjectSnapshot(subjectId),
+      availableAmount,
+      initialAmount: availableAmount,
+      usedAmount: 0,
+      lockedAmount: 0,
+      refundedAmount: 0,
+      coveredProjectIds,
+      active: true,
+      createdAt: asOf,
+      _seq: ++this.seq,
+    };
+    this.subsidyPools.set(poolId, pool);
+    this.log('subsidyPool.created', { poolId, subjectId, availableAmount, coveredProjectIds });
+    return this.presentSubsidyPool(pool, asOf);
+  }
+
+  _normalizeProjectScope(raw) {
+    if (raw === undefined || raw === null) return [];
+    if (typeof raw === 'string' && raw.trim() !== '') {
+      this.getProject(raw);
+      return [raw];
+    }
+    if (!Array.isArray(raw)) throw bad('coveredProjectIds 必须是项目 ID 数组');
+    const seen = new Set();
+    for (const item of raw) {
+      if (!isNonEmptyString(item)) throw bad('coveredProjectIds 条目必须是非空字符串');
+      this.getProject(item);
+      if (seen.has(item)) throw bad(`coveredProjectIds 重复: ${item}`);
+      seen.add(item);
+    }
+    return [...seen];
+  }
+
+  getSubsidyPool(poolId, asOf) {
+    const pool = this.subsidyPools.get(poolId);
+    if (!pool) throw notFound(`补助池不存在: ${poolId}`);
+    const at = this.at(asOf, 'asOf');
+    this._refreshSettlements(at);
+    return this.presentSubsidyPool(pool, at);
+  }
+
+  listSubsidyPools(asOf) {
+    const at = this.at(asOf, 'asOf');
+    this._refreshSettlements(at);
+    return [...this.subsidyPools.values()]
+      .sort((a, b) => a._seq - b._seq)
+      .map((pool) => this.presentSubsidyPool(pool, at));
+  }
+
+  createSettlement(body = {}) {
+    const settlementNo = reqStr(body, 'settlementNo');
+    const memberId = reqStr(body, 'memberId');
+    const member = this.members.get(memberId);
+    if (!member) throw notFound(`会员不存在: ${memberId}`);
+    const channel = reqStr(body, 'paymentChannel');
+    if (body.paidAmount !== undefined && body.paidAmount !== null) {
+      throw bad('paidAmount 由服务端按账单自付部分汇总，请勿传入');
+    }
+    const asOf = this.at(body.asOf);
+    // 先推进过期：过期后的占用立即释放，可用余额与可结账资格马上反映给调用方
+    this._refreshSettlements(asOf);
+
+    const rawBills = body.charges !== undefined ? body.charges : body.requests;
+    const incoming = this._normalizeSettlementBills(rawBills, memberId);
+
+    // 幂等：同号重送
+    const existing = this.settlementByNo.get(settlementNo);
+    if (existing) {
+      if (existing.memberId !== memberId || !this._matchesSettlement(existing, incoming)) {
+        throw conflict('SETTLEMENT_NO_CONFLICT', `结账号 ${settlementNo} 已用于另一笔不同的合并结账申请`);
+      }
+      return { replayed: true, settlement: this.presentSettlement(existing, asOf) };
+    }
+    if (incoming.bills.length < 2) throw bad('合并结账至少需要两张付款请求（charges）');
+
+    const selfPayTotal = incoming.sorted.reduce((acc, b) => acc + b.selfPayAmount, 0);
+    if (selfPayTotal <= 0) {
+      throw bad('整单须同时包含补助与自付：本申请自付合计为 0（请至少为一张账单指定部分自付）');
+    }
+
+    // 全量校验（任一不合格 → 整单不产生占用）
+    for (const b of incoming.sorted) {
+      const reason = this._chargeBlockReason(b.charge);
+      if (reason) {
+        const code = reason === 'PAID' ? 'CHARGE_ALREADY_PAID'
+          : reason === 'OCCUPIED' ? 'PAYMENT_REQUEST_OCCUPIED'
+            : reason === 'NOT_INVOICED' ? 'CHARGE_NOT_INVOICED'
+              : 'CHARGE_NOT_SETTLEABLE';
+        throw conflict(code, `账单 ${b.charge.chargeId} 当前状态为 ${b.charge.status}，不能并入本结账单`);
+      }
+      if (b.poolId) {
+        const err = this._poolError(b.pool, b.charge, b.subsidyAmount);
+        if (err === 'POOL_INSUFFICIENT_BALANCE') {
+          throw conflict('SUBSIDY_POOL_INSUFFICIENT', `补助池 ${b.poolId} 可用余额不足（需 ${b.subsidyAmount} 分）`);
+        }
+        if (err) {
+          throw conflict('SUBSIDY_POOL_MISMATCH', `补助池 ${b.poolId} 不适用于账单 ${b.charge.chargeId}: ${err}`);
+        }
+      }
+    }
+    // 同一补助池多张账单合计不能超过其可用余额
+    const perPool = new Map();
+    for (const b of incoming.sorted) {
+      if (!b.poolId) continue;
+      perPool.set(b.poolId, (perPool.get(b.poolId) || 0) + b.subsidyAmount);
+    }
+    for (const [poolId, needed] of perPool) {
+      const pool = this.subsidyPools.get(poolId);
+      const remaining = Math.max(0, pool.availableAmount - pool.lockedAmount);
+      if (needed > remaining) {
+        throw conflict('SUBSIDY_POOL_INSUFFICIENT', `补助池 ${poolId} 可用余额 ${remaining} 分不足以承担合计 ${needed} 分`);
+      }
+    }
+
+    // 提交：锁定账款 + 补助额度
+    const settlementId = this.nextId('stl_', 5);
+    const expiresAt = new Date(Date.parse(asOf) + SETTLEMENT_TTL_MS).toISOString();
+    const bills = incoming.sorted.map((b, idx) => {
+      const bill = {
+        billId: `bill_${String(idx + 1).padStart(2, '0')}`,
+        chargeId: b.charge.chargeId,
+        requestId: b.requestId,
+        invoiceId: b.invoiceId,
+        memberId: b.memberId,
+        subjectId: b.subjectId,
+        subjectSnapshot: b.subjectSnapshot,
+        projectId: b.projectId,
+        amount: b.amount,
+        subsidyAmount: b.subsidyAmount,
+        subsidyPoolId: b.poolId,
+        subsidyPoolSnapshot: b.pool
+          ? { poolId: b.pool.poolId, name: b.pool.name, subjectId: b.pool.subjectId }
+          : null,
+        selfPayAmount: b.selfPayAmount,
+        status: 'PENDING',
+        paymentId: null,
+        cashReceiptId: null,
+        cashExternalRef: null,
+        paidAt: null,
+        subsidyConsumed: false,
+        subsidyLockedAt: b.poolId ? asOf : null,
+        lateCash: null,
+        refund: null,
+      };
+      return bill;
+    });
+    const settlement = {
+      settlementId,
+      settlementNo,
+      memberId,
+      memberSnapshot: { memberId, name: member.name },
+      paymentChannel: channel,
+      currency: 'CNY',
+      status: SETTLEMENT_OPEN,
+      bills,
+      subsidyTotal: bills.reduce((a, b) => a + b.subsidyAmount, 0),
+      selfPayTotal: bills.reduce((a, b) => a + b.selfPayAmount, 0),
+      totalAmount: bills.reduce((a, b) => a + b.amount, 0),
+      subjectIds: [...new Set(bills.map((b) => b.subjectId))],
+      createdAt: asOf,
+      expiresAt,
+      paidAt: null,
+      closedAt: null,
+      expiredAt: null,
+      cancelledAt: null,
+      cancelReason: null,
+      paymentId: null,
+      receipt: null,
+      cashReceipt: null,
+      refunds: [],
+      refundedAmount: 0,
+      refundedSubsidyAmount: 0,
+      refundedSelfPayAmount: 0,
+      _sig: incoming.sorted.map((b) => ({
+        requestId: b.requestId, poolId: b.poolId || null, subsidyAmount: b.subsidyAmount,
+      })),
+    };
+
+    for (const bill of bills) {
+      const charge = this.getCharge(bill.chargeId);
+      this._lockCharge(charge);
+      charge.lockedBySettlementId = settlementId;
+      if (bill.subsidyPoolId) {
+        const pool = this.subsidyPools.get(bill.subsidyPoolId);
+        pool.lockedAmount += bill.subsidyAmount;
+      }
+    }
+    this.settlements.set(settlementId, settlement);
+    this.settlementByNo.set(settlementNo, settlement);
+    this.log('settlement.created', {
+      settlementId, settlementNo, memberId, paymentChannel: channel,
+      totalAmount: settlement.totalAmount, subsidyTotal: settlement.subsidyTotal,
+      selfPayTotal: settlement.selfPayTotal, expiresAt,
+    });
+    return { replayed: false, settlement: this.presentSettlement(settlement, asOf) };
+  }
+
+  getSettlement(id, asOf) {
+    const st = this.settlements.get(id) || this.settlementByNo.get(id);
+    if (!st) throw notFound(`结账单不存在: ${id}`);
+    const at = this.at(asOf, 'asOf');
+    this._refreshSettlements(at);
+    return this.presentSettlement(st, at);
+  }
+
+  listSettlements(asOf) {
+    const at = this.at(asOf, 'asOf');
+    this._refreshSettlements(at);
+    return [...this.settlements.values()]
+      .sort((a, b) => a.createdAt === b.createdAt
+        ? (a.settlementId < b.settlementId ? -1 : 1)
+        : (a.createdAt < b.createdAt ? -1 : 1))
+      .map((st) => this.presentSettlement(st, at));
+  }
+
+  cancelSettlement(id, body = {}) {
+    const st = this.settlements.get(id) || this.settlementByNo.get(id);
+    if (!st) throw notFound(`结账单不存在: ${id}`);
+    const asOf = this.at(body.asOf, 'asOf');
+    this._refreshSettlements(asOf);
+    if (st.status === SETTLEMENT_PAID) {
+      throw conflict('SETTLEMENT_ALREADY_PAID', '已结清的结账单只能按账单退款，不能取消');
+    }
+    if (st.status === SETTLEMENT_CANCELLED || st.status === SETTLEMENT_EXPIRED) {
+      return { replayed: true, settlement: this.presentSettlement(st, asOf) };
+    }
+    st.status = SETTLEMENT_CANCELLED;
+    st.cancelledAt = asOf;
+    st.closedAt = asOf;
+    st.cancelReason = optStr(body, 'reason') || null;
+    this._releaseSettlementLocks(st);
+    this.log('settlement.cancelled', { settlementId: st.settlementId, cancelledAt: asOf });
+    return { replayed: false, settlement: this.presentSettlement(st, asOf) };
+  }
+
+  paySettlement(id, body = {}) {
+    const st = this.settlements.get(id) || this.settlementByNo.get(id);
+    if (!st) throw notFound(`结账单不存在: ${id}`);
+    const externalRef = reqStr(body, 'externalRef');
+    const asOf = this.at(body.paidAt, 'paidAt');
+    this._refreshSettlements(asOf);
+
+    const amount = optInt(body, 'amount');
+    const channel = optStr(body, 'channel');
+
+    // 已付款：重送同一外部流水 → 幂等；其他流水 → 冲突
+    if (st.status === SETTLEMENT_PAID) {
+      if (externalRef === st.cashExternalRef) {
+        return { replayed: true, settlement: this.presentSettlement(st, asOf) };
+      }
+      throw conflict('PAYMENT_REF_REUSED', '该结账单已由另一笔外部扣款结清');
+    }
+
+    // 取消/到期后迟到的成功通知
+    if (st.status === SETTLEMENT_CANCELLED || st.status === SETTLEMENT_EXPIRED) {
+      return { replayed: false, settlement: this._receiveLateCash(st, { externalRef, channel, amount, asOf }) };
+    }
+
+    // 仍在有效期内（此刻已推进过期）
+    if (channel === undefined) throw bad('缺少或非法的字段: channel');
+    if (channel !== st.paymentChannel) {
+      throw conflict('PAYMENT_CHANNEL_MISMATCH', `模拟渠道须为 ${st.paymentChannel}，收到 ${channel}`);
+    }
+    if (amount !== undefined && amount !== st.selfPayTotal) {
+      throw conflict('PAYMENT_AMOUNT_MISMATCH', `实付总额须为 ${st.selfPayTotal} 分，收到 ${amount} 分`);
+    }
+    const owner = this._findExternalRefOwner(externalRef);
+    if (owner) {
+      throw conflict('PAYMENT_REF_REUSED', '该外部流水号已被其他结账或单笔支付使用，不能复用');
+    }
+
+    return { replayed: false, settlement: this._completeSettlement(st, { externalRef, channel, asOf }) };
+  }
+
+  _completeSettlement(st, { externalRef, channel, asOf }) {
+    const paidAt = asOf;
+    const receiptId = this.nextId('rcpt_', 5);
+    const paymentId = this.nextId('pay_', 5);
+    const member = this.members.get(st.memberId);
+    const receipt = {
+      receiptId,
+      kind: 'PAYMENT',
+      scope: 'SETTLEMENT',
+      settlementId: st.settlementId,
+      settlementNo: st.settlementNo,
+      paymentId,
+      requestId: null,
+      invoiceId: null,
+      chargeId: null,
+      chargeIds: st.bills.map((b) => b.chargeId),
+      memberId: st.memberId,
+      memberSnapshot: member ? { memberId: member.memberId, name: member.name } : { memberId: st.memberId },
+      subjectId: st.subjectIds.length === 1 ? st.subjectIds[0] : null,
+      subjectSnapshot: st.subjectIds.length === 1 ? this.subjectSnapshot(st.subjectIds[0]) : null,
+      subjectIds: [...st.subjectIds],
+      amount: st.selfPayTotal,
+      channel,
+      externalRef,
+      paidAt,
+      receivedAt: this.now(),
+      issuedAt: this.now(),
+      note: '合并结账的同一笔现金回执；补助部分由各补助池承担，自付部分由本回执一次性扣除。',
+    };
+    this.receipts.set(receiptId, receipt);
+
+    // 各账单按原收款主体入账
+    for (const bill of st.bills) {
+      const charge = this.getCharge(bill.chargeId);
+      charge.status = charge.statusBeforeLock || ST_PENDING;
+      charge.statusBeforeLock = null;
+      charge.lockedBySettlementId = null;
+      if (bill.subsidyPoolId && bill.subsidyAmount > 0) {
+        const pool = this.subsidyPools.get(bill.subsidyPoolId);
+        pool.lockedAmount = Math.max(0, pool.lockedAmount - bill.subsidyAmount);
+        pool.availableAmount = Math.max(0, pool.availableAmount - bill.subsidyAmount);
+        pool.usedAmount += bill.subsidyAmount;
+        bill.subsidyConsumed = true;
+      }
+      charge.paidAmount = charge.amount;
+      charge.paidAt = paidAt;
+      charge.paymentId = paymentId;
+      charge.paymentChannel = channel;
+      charge.channelRef = externalRef;
+      charge.status = ST_PAID;
+      charge.settlementId = st.settlementId;
+      charge.settlementBillId = bill.billId;
+
+      const request = this.requests.get(bill.requestId);
+      if (request) {
+        request.paidAmount = bill.amount;
+        request.status = 'PAID';
+        request.paymentId = paymentId;
+        request.paidAt = paidAt;
+        request.settlementId = st.settlementId;
+      }
+      const invoice = this.invoices.get(bill.invoiceId);
+      if (invoice) invoice.status = 'PAID';
+
+      bill.status = 'PAID';
+      bill.paymentId = paymentId;
+      bill.cashReceiptId = receiptId;
+      bill.cashExternalRef = externalRef;
+      bill.paidAt = paidAt;
+    }
+    st.status = SETTLEMENT_PAID;
+    st.paidAt = paidAt;
+    st.closedAt = paidAt;
+    st.paymentId = paymentId;
+    st.receipt = receipt;
+    st.cashReceipt = receipt;
+    st.cashExternalRef = externalRef;
+    st.cashChannel = channel;
+    st.cashAmount = st.selfPayTotal;
+    this.externalRefIndex.set(externalRef, { type: 'SETTLEMENT', id: st.settlementId, paymentId });
+    this.log('settlement.paid', {
+      settlementId: st.settlementId, settlementNo: st.settlementNo,
+      paymentId, externalRef, channel, selfPayTotal: st.selfPayTotal, paidAt,
+    });
+    return this.presentSettlement(st, this.now());
+  }
+
+  _receiveLateCash(st, { externalRef, channel, amount, asOf }) {
+    // 重送：同一迟到的外部流水返回同一退款结果
+    if (st.lateCash && st.lateCash.externalRef === externalRef) {
+      return this.presentSettlement(st, this.now());
+    }
+    // 每张结账单的有效成功通知只对应一笔外部扣款：已有一笔后不得再接受另一流水
+    if (st.lateCash) {
+      throw conflict('SETTLEMENT_ALREADY_CLOSED', '该结账单已有唯一一笔外部扣款通知，不能接受另一流水号');
+    }
+    const owner = this._findExternalRefOwner(externalRef);
+    if (owner) {
+      throw conflict('PAYMENT_REF_REUSED', '该外部流水号已被其他结账或单笔支付使用，不能复用');
+    }
+    if (channel !== undefined && channel !== st.paymentChannel) {
+      throw conflict('PAYMENT_CHANNEL_MISMATCH', `模拟渠道须为 ${st.paymentChannel}，收到 ${channel}`);
+    }
+    const lateAmount = amount !== undefined ? amount : st.selfPayTotal;
+    if (lateAmount !== st.selfPayTotal) {
+      throw conflict('PAYMENT_AMOUNT_MISMATCH', `迟到通知金额须为原自付总额 ${st.selfPayTotal} 分`);
+    }
+    const receiptId = this.nextId('rcpt_', 5);
+    const paymentId = this.nextId('pay_', 5);
+    const refundedAt = asOf;
+    const receipt = {
+      receiptId,
+      kind: 'PAYMENT',
+      scope: 'SETTLEMENT',
+      settlementId: st.settlementId,
+      settlementNo: st.settlementNo,
+      paymentId,
+      requestId: null,
+      invoiceId: null,
+      chargeId: null,
+      chargeIds: st.bills.map((b) => b.chargeId),
+      memberId: st.memberId,
+      memberSnapshot: st.memberSnapshot,
+      subjectId: st.subjectIds.length === 1 ? st.subjectIds[0] : null,
+      subjectIds: [...st.subjectIds],
+      amount: lateAmount,
+      channel: st.paymentChannel,
+      externalRef,
+      paidAt: refundedAt,
+      receivedAt: this.now(),
+      issuedAt: this.now(),
+      late: true,
+      autoRefunded: true,
+      note: '结账单已取消/到期后收到的成功通知：整笔自付款原路退回，保留关联回执。',
+    };
+    this.receipts.set(receiptId, receipt);
+    const refundRef = `${externalRef}-REFUND-${receiptId}`;
+    const reversedReceipt = {
+      receiptId: this.nextId('rcpt_', 5),
+      kind: 'REFUND',
+      scope: 'SETTLEMENT_LATE_CASH',
+      settlementId: st.settlementId,
+      settlementNo: st.settlementNo,
+      paymentId,
+      chargeId: null,
+      chargeIds: st.bills.map((b) => b.chargeId),
+      memberId: st.memberId,
+      subjectId: receipt.subjectId,
+      subjectIds: [...st.subjectIds],
+      amount: lateAmount,
+      channel: st.paymentChannel,
+      originalReceiptId: receiptId,
+      originalChannel: st.paymentChannel,
+      originalExternalRef: externalRef,
+      externalRef: refundRef,
+      issuedAt: refundedAt,
+      note: '取消/到期后的迟到扣款整笔原路退回；账单单据与补助池不受影响。',
+    };
+    this.receipts.set(reversedReceipt.receiptId, reversedReceipt);
+    this.externalRefIndex.set(externalRef, { type: 'SETTLEMENT_LATE', id: st.settlementId, paymentId });
+    st.lateCash = {
+      receiptId,
+      paymentId,
+      externalRef,
+      channel: st.paymentChannel,
+      amount: lateAmount,
+      refundedAt,
+      refund: { receiptId: reversedReceipt.receiptId, externalRef: refundRef, amount: lateAmount, channel: st.paymentChannel },
+      note: '迟到扣款已整笔退回；账单与补助池不受影响。',
+    };
+    this.log('settlement.lateCashRefunded', {
+      settlementId: st.settlementId, externalRef, amount: lateAmount, receiptId,
+    });
+    return this.presentSettlement(st, this.now());
+  }
+
+  /** 财务按账单全额退款（既有退款入口：POST /api/charges/:chargeId/refund）。 */
+  refundSettlementBill(chargeId, body = {}) {
+    const charge = this.getCharge(chargeId);
+    if (!charge.settlementId) {
+      throw conflict('REFUND_NOT_ALLOWED', '该账款不属于合并结账单，不能按账单退款');
+    }
+    if (charge.status !== ST_PAID && charge.status !== ST_REFUNDED) {
+      throw conflict('REFUND_NOT_ALLOWED', '只有已结清的合并结账账单才能按账单退款');
+    }
+    const prior = this.settlementBillRefunds.get(chargeId);
+    if (prior) return this._presentBillRefundResult(prior, true);
+
+    const st = this.settlements.get(charge.settlementId);
+    const bill = st.bills.find((b) => b.chargeId === chargeId);
+    const amount = optInt(body, 'amount') ?? charge.paidAmount;
+    if (amount !== charge.paidAmount) {
+      throw bad(`合并结账账单只支持全额退款 ${charge.paidAmount} 分，收到 ${amount} 分`);
+    }
+    const requestedChannel = optStr(body, 'channel');
+    if (requestedChannel && bill.cashExternalRef && requestedChannel !== st.cashChannel) {
+      throw conflict('REFUND_CHANNEL_MISMATCH', `必须使用原付款渠道 ${st.cashChannel} 退款，收到 ${requestedChannel}`);
+    }
+    const requestedRef = optStr(body, 'originalExternalRef');
+    if (requestedRef && bill.cashExternalRef && requestedRef !== bill.cashExternalRef) {
+      throw conflict('REFUND_RECEIPT_MISMATCH', `原渠道现金流水应为 ${bill.cashExternalRef}，收到 ${requestedRef}`);
+    }
+
+    const requestedAt = this.now();
+    const refundId = `REF-${String(this.refunds.size + 1).padStart(4, '0')}`;
+    const refundReceiptId = this.nextId('rcpt_', 5);
+    const subjectId = bill.subjectId;
+    const subject = bill.subjectSnapshot;
+    const refundReceipt = {
+      receiptId: refundReceiptId,
+      kind: 'REFUND',
+      scope: 'SETTLEMENT_BILL',
+      refundId,
+      settlementId: st.settlementId,
+      settlementNo: st.settlementNo,
+      billId: bill.billId,
+      paymentId: bill.paymentId,
+      requestId: bill.requestId,
+      invoiceId: bill.invoiceId,
+      chargeId,
+      memberId: bill.memberId,
+      subjectId,
+      subjectSnapshot: subject,
+      amount: bill.selfPayAmount,
+      subsidyAmount: bill.subsidyAmount,
+      channel: st.cashChannel,
+      originalChannel: st.cashChannel,
+      originalExternalRef: bill.cashExternalRef,
+      originalReceiptId: bill.cashReceiptId,
+      externalRef: `${bill.cashExternalRef}-REFUND-${refundId}`,
+      issuedAt: requestedAt,
+      billSummary: { chargeId, subjectId, amount: bill.amount, subsidyAmount: bill.subsidyAmount, selfPayAmount: bill.selfPayAmount },
+      note: '合并结账按账单全额退款：补助部分回到原补助池，自付部分沿原结账单渠道及现金流水退回。',
+    };
+    this.receipts.set(refundReceiptId, refundReceipt);
+
+    const subsidyReceipt = bill.subsidyPoolId ? {
+      receiptId: this.nextId('rcpt_', 5),
+      kind: 'REFUND',
+      scope: 'SUBSIDY_POOL_RETURN',
+      refundId,
+      settlementId: st.settlementId,
+      billId: bill.billId,
+      chargeId,
+      subjectId,
+      poolId: bill.subsidyPoolId,
+      amount: bill.subsidyAmount,
+      issuedAt: requestedAt,
+      note: '补助部分回到原补助池，可再次用于其他结账。',
+    } : null;
+    if (subsidyReceipt) this.receipts.set(subsidyReceipt.receiptId, subsidyReceipt);
+
+    const refund = {
+      refundId,
+      mode: 'SETTLEMENT_BILL_FULL',
+      chargeId,
+      settlementId: st.settlementId,
+      settlementNo: st.settlementNo,
+      billId: bill.billId,
+      requestId: bill.requestId,
+      invoiceId: bill.invoiceId,
+      paymentId: bill.paymentId,
+      memberId: bill.memberId,
+      amount: bill.amount,
+      subsidyRefundAmount: bill.subsidyAmount,
+      cashRefundAmount: bill.selfPayAmount,
+      selfPayRefundAmount: bill.selfPayAmount,
+      status: 'SUCCEEDED',
+      subjectId,
+      subjectSnapshot: subject,
+      channel: st.cashChannel,
+      originalReceipt: {
+        receiptId: bill.cashReceiptId,
+        channel: st.cashChannel,
+        externalRef: bill.cashExternalRef,
+        amount: st.selfPayTotal,
+      },
+      receipt: refundReceipt,
+      subsidyReceipt,
+      createdAt: requestedAt,
+      note: '只影响本账单：补助回原池，自付沿原渠道/现金流水退回；重试返回同一结果。',
+    };
+    this.refunds.set(refundId, refund);
+
+    // 补助池回补
+    if (bill.subsidyPoolId && bill.subsidyAmount > 0) {
+      const pool = this.subsidyPools.get(bill.subsidyPoolId);
+      pool.usedAmount = Math.max(0, pool.usedAmount - bill.subsidyAmount);
+      pool.availableAmount = Math.min(pool.initialAmount, pool.availableAmount + bill.subsidyAmount);
+      pool.refundedAmount += bill.subsidyAmount;
+    }
+
+    charge.refundId = refundId;
+    charge.refundedAmount = bill.amount;
+    charge.refundedAt = requestedAt;
+    charge.status = ST_REFUNDED;
+    const invoice = this.invoices.get(bill.invoiceId);
+    if (invoice) invoice.status = 'REFUNDED';
+    const request = this.requests.get(bill.requestId);
+    if (request) request.status = 'REFUNDED';
+    bill.status = 'REFUNDED';
+    bill.refund = {
+      refundId, receiptId: refundReceiptId,
+      subsidyReceiptId: subsidyReceipt ? subsidyReceipt.receiptId : null,
+      subsidyAmount: bill.subsidyAmount, selfPayAmount: bill.selfPayAmount,
+      amount: bill.amount, refundedAt: requestedAt,
+    };
+    st.refunds.push({ billId: bill.billId, chargeId, refundId, amount: bill.amount });
+    st.refundedAmount = (st.refundedAmount || 0) + bill.amount;
+    st.refundedSubsidyAmount = (st.refundedSubsidyAmount || 0) + bill.subsidyAmount;
+    st.refundedSelfPayAmount = (st.refundedSelfPayAmount || 0) + bill.selfPayAmount;
+
+    const record = { refund, receipt: refundReceipt, subsidyReceipt };
+    this.settlementBillRefunds.set(chargeId, record);
+    this.log('settlement.billRefunded', {
+      refundId, settlementId: st.settlementId, chargeId,
+      subsidyAmount: bill.subsidyAmount, selfPayAmount: bill.selfPayAmount,
+    });
+    return this._presentBillRefundResult(record, false);
+  }
+
+  _presentBillRefundResult(record, replayed) {
+    return {
+      replayed,
+      refund: clone(record.refund),
+      receipt: clone(record.receipt),
+      ...(record.subsidyReceipt ? { subsidyReceipt: clone(record.subsidyReceipt) } : {}),
+    };
+  }
+
+  presentSubsidyPool(pool, asOf) {
+    const at = asOf || this.now();
+    const activeLocks = [...this.settlements.values()].filter(
+      (st) => st.status === SETTLEMENT_OPEN && at < st.expiresAt,
+    );
+    const lockedBy = [];
+    let lockedSum = 0;
+    for (const st of activeLocks) {
+      for (const bill of st.bills) {
+        if (bill.subsidyPoolId !== pool.poolId) continue;
+        if (bill.status !== 'PENDING') continue;
+        lockedSum += bill.subsidyAmount;
+        lockedBy.push({
+          settlementId: st.settlementId,
+          billId: bill.billId,
+          chargeId: bill.chargeId,
+          amount: bill.subsidyAmount,
+          expiresAt: st.expiresAt,
+        });
+      }
+    }
+    const available = pool.availableAmount - pool.lockedAmount;
+    return {
+      poolId: pool.poolId,
+      name: pool.name,
+      subjectId: pool.subjectId,
+      subjectSnapshot: pool.subjectSnapshot,
+      availableAmount: pool.availableAmount,
+      initialAmount: pool.initialAmount,
+      usedAmount: pool.usedAmount,
+      refundedAmount: pool.refundedAmount,
+      lockedAmount: pool.lockedAmount,
+      allocatableAmount: available,
+      totalAvailableAmount: available,
+      coveredProjectIds: [...pool.coveredProjectIds],
+      projectScopeNote: pool.coveredProjectIds.length ? '仅限指定项目' : '不限项目',
+      active: pool.active !== false,
+      lockedBy,
+      createdAt: pool.createdAt,
+      note: '可分配余额 = 可用金额 - 生效中结账占用；过期占用立即释放。',
+    };
+  }
+
+  presentSettlement(st, asOf) {
+    const at = asOf || this.now();
+    return {
+      settlementId: st.settlementId,
+      settlementNo: st.settlementNo,
+      memberId: st.memberId,
+      memberSnapshot: st.memberSnapshot,
+      paymentChannel: st.paymentChannel,
+      currency: st.currency,
+      status: st.status,
+      bills: st.bills.map((b) => ({
+        billId: b.billId,
+        chargeId: b.chargeId,
+        requestId: b.requestId,
+        invoiceId: b.invoiceId,
+        memberId: b.memberId,
+        subjectId: b.subjectId,
+        subjectSnapshot: b.subjectSnapshot,
+        projectId: b.projectId,
+        amount: b.amount,
+        subsidyAmount: b.subsidyAmount,
+        subsidyPoolId: b.subsidyPoolId,
+        subsidyPoolSnapshot: b.subsidyPoolSnapshot,
+        selfPayAmount: b.selfPayAmount,
+        status: b.status,
+        mixed: b.subsidyAmount > 0 && b.selfPayAmount > 0,
+        subsidyConsumed: !!b.subsidyConsumed,
+        paymentId: b.paymentId,
+        cashReceiptId: b.cashReceiptId,
+        cashExternalRef: b.cashExternalRef,
+        paidAt: b.paidAt,
+        refund: b.refund ? clone(b.refund) : null,
+      })),
+      subsidyTotal: st.subsidyTotal,
+      selfPayTotal: st.selfPayTotal,
+      totalAmount: st.totalAmount,
+      subjectIds: [...st.subjectIds],
+      createdAt: st.createdAt,
+      expiresAt: st.expiresAt,
+      effectiveNow: at,
+      paidAt: st.paidAt,
+      closedAt: st.closedAt,
+      expiredAt: st.expiredAt,
+      cancelledAt: st.cancelledAt,
+      cancelReason: st.cancelReason,
+      paymentId: st.paymentId,
+      cashReceiptId: st.cashReceipt ? st.cashReceipt.receiptId : null,
+      cashReceipt: st.cashReceipt ? clone(st.cashReceipt) : null,
+      cashExternalRef: st.cashExternalRef || null,
+      cashChannel: st.cashChannel || null,
+      cashAmount: st.cashAmount ?? null,
+      lateCash: st.lateCash ? clone(st.lateCash) : null,
+      refunds: clone(st.refunds || []),
+      refundedAmount: st.refundedAmount || 0,
+      refundedSubsidyAmount: st.refundedSubsidyAmount || 0,
+      refundedSelfPayAmount: st.refundedSelfPayAmount || 0,
+      note: '账单顺序无关；同一结账号重送同一申请返回本单。补助池须匹配原付款请求的收款主体与项目限制。',
+    };
   }
 
   // -- 出账 ------------------------------------------------------------------
@@ -984,10 +1978,19 @@ class Platform {
   payCharge(chargeId, body = {}) {
     const charge = this.getCharge(chargeId);
     const externalRef = reqStr(body, 'externalRef');
+    const asOf = this.at(body.paidAt, 'paidAt');
+    // 先推进惰性到期，保证过期结账释放占用后即可单笔支付
+    this._refreshSettlements(asOf);
+    if (charge.status === ST_LOCKED) {
+      throw conflict('PAYMENT_REQUEST_OCCUPIED', '该付款请求已被合并结账占用，等待付款期间不能单笔支付');
+    }
     const existing = [...this.payments.values()].find((p) => p.externalRef === externalRef);
     if (existing) {
       if (existing.chargeId !== chargeId) throw conflict('PAYMENT_REF_REUSED', '该外部流水号已用于其他账款');
       return { replayed: true, payment: clone(existing), charge: this.presentCharge(charge) };
+    }
+    if (this._findExternalRefOwner(externalRef)) {
+      throw conflict('PAYMENT_REF_REUSED', '该外部流水号已被合并结账使用，不能在单笔支付中复用');
     }
     if (charge.status === ST_PAID) throw conflict('CHARGE_ALREADY_PAID', '该账款已全额支付');
     if (charge.status === ST_REFUNDED) throw conflict('CHARGE_REFUNDED', '该账款已退款');
@@ -1044,6 +2047,7 @@ class Platform {
     payment.receipt = receipt;
     this.payments.set(paymentId, payment);
     this.receipts.set(receiptId, receipt);
+    this.externalRefIndex.set(externalRef, { type: 'CHARGE', id: chargeId, paymentId });
 
     charge.paidAmount = amount;
     charge.paidAt = paidAt;
@@ -1069,6 +2073,8 @@ class Platform {
 
   refundCharge(chargeId, body = {}) {
     const charge = this.getCharge(chargeId);
+    // 合并结账中的账单：财务按账单全额退款（补助回原池、自付沿原现金流水退回）
+    if (charge.settlementId) return this.refundSettlementBill(chargeId, body);
     if (charge.status !== ST_PAID) throw conflict('REFUND_NOT_ALLOWED', '只有已扣款的账款才能退款');
     if (charge.refundId) throw conflict('REFUND_NOT_ALLOWED', '该账款已退款');
     const amount = optInt(body, 'amount') ?? charge.paidAmount;
@@ -1210,6 +2216,9 @@ class Platform {
       refundId: charge.refundId,
       refundedAmount: charge.refundedAmount,
       migrationId: charge.migrationId,
+      settlementId: charge.settlementId || null,
+      settlementBillId: charge.settlementBillId || null,
+      lockedBySettlementId: charge.lockedBySettlementId || null,
       dueDate: charge.dueDate || null,
       createdAt: charge.createdAt,
       billingVersion: charge.billVersion || null,
@@ -1248,12 +2257,12 @@ class Platform {
       issuedAt: req.issuedAt,
       dueDate: req.dueDate,
       paymentId: req.paymentId,
+      settlementId: req.settlementId || null,
       note: '付款请求归属开出它的主体，后续到账不改变归属',
     };
   }
 
-  _presentAcceptance(a) {
-    return {
+  _presentAcceptance(a) {    return {
       acceptId: a.acceptId,
       subscriptionId: a.subscriptionId,
       memberId: a.memberId,
@@ -1316,6 +2325,43 @@ class Platform {
     );
     const sum = (arr, f) => arr.reduce((acc, x) => acc + f(x), 0);
     const invoiced = charges.filter((c) => c.invoiceId !== null);
+
+    // 合并结账：现金一次扣除，但收支须按“各主体账单”分别归属，且每笔只计一次。
+    // 已结清/已退回的账单按账单实际金额计入对应主体，不重复累加同一笔现金回执。
+    const settlementLines = [];
+    for (const st of this.settlements.values()) {
+      for (const bill of st.bills) {
+        if (bill.status !== 'PAID' && bill.status !== 'REFUNDED') continue;
+        if (subjectId && bill.subjectId !== subjectId) continue;
+        if (memberId && bill.memberId !== memberId) continue;
+        if (projectId && bill.projectId !== projectId) continue;
+        settlementLines.push({
+          settlementId: st.settlementId,
+          settlementNo: st.settlementNo,
+          billId: bill.billId,
+          chargeId: bill.chargeId,
+          subjectId: bill.subjectId,
+          projectId: bill.projectId,
+          billAmount: bill.amount,
+          subsidyAmount: bill.subsidyAmount,
+          selfPayAmount: bill.selfPayAmount,
+          status: bill.status,
+          settlementStatus: st.status,
+          cashReceiptId: bill.cashReceiptId,
+          cashExternalRef: bill.cashExternalRef,
+          paidAt: bill.paidAt,
+          refundedAmount: bill.refund ? bill.amount : 0,
+        });
+      }
+    }
+    const settledBillAmount = sum(
+      settlementLines.filter((l) => l.status === 'PAID' || l.status === 'REFUNDED'),
+      (l) => l.billAmount,
+    );
+    const settlementCashAmount = sum(
+      settlementLines.filter((l) => l.status === 'PAID' || l.status === 'REFUNDED'),
+      (l) => l.selfPayAmount,
+    );
     return {
       subjectId: subjectId || null,
       charges: charges.map((c) => this.presentCharge(c)),
@@ -1328,11 +2374,14 @@ class Platform {
       receipts: [...receipts],
       payments: payments.map((p) => clone(p)),
       refunds: refunds.map((r) => clone(r)),
+      settlementBills: settlementLines,
       totals: {
         invoicedAmount: sum(invoiced, (c) => c.amount),
-        paidAmount: sum(payments, (p) => p.amount),
+        paidAmount: sum(payments, (p) => p.amount) + settledBillAmount,
         refundedAmount: sum(refunds, (r) => r.amount),
         outstandingAmount: sum(charges, (c) => this._outstanding(c)),
+        settlementSettledAmount: settledBillAmount,
+        settlementCashAmount,
       },
     };
   }
@@ -1345,6 +2394,9 @@ class Platform {
     const q = url.searchParams;
     const qs = (k) => (q.get(k) === null ? undefined : q.get(k));
     let m;
+
+    // 惰性到期：任何一次调用都先按服务器时钟推进过期，确保释放占用立即可见
+    this._refreshSettlements(this.now());
 
     if (method === 'GET' && path === '/api/health') {
       return { status: 200, body: { ok: true, now: this.now() } };
@@ -1482,9 +2534,10 @@ class Platform {
         body: {
           items: [...this.receipts.values()].filter((r) =>
             (!qs('kind') || r.kind === qs('kind')) &&
-            (!qs('subjectId') || r.subjectId === qs('subjectId')) &&
-            (!qs('chargeId') || r.chargeId === qs('chargeId')) &&
-            (!qs('paymentId') || r.paymentId === qs('paymentId'))),
+            (!qs('subjectId') || r.subjectId === qs('subjectId') || (r.subjectIds || []).includes(qs('subjectId'))) &&
+            (!qs('chargeId') || r.chargeId === qs('chargeId') || (r.chargeIds || []).includes(qs('chargeId'))) &&
+            (!qs('paymentId') || r.paymentId === qs('paymentId')) &&
+            (!qs('settlementId') || r.settlementId === qs('settlementId'))),
         },
       };
     }
@@ -1521,6 +2574,56 @@ class Platform {
       const mig = this.migrations.get(decodeURIComponent(m[1]));
       if (!mig) throw notFound(`迁移不存在: ${m[1]}`);
       return { status: 200, body: this.presentMigration(mig) };
+    }
+    if (method === 'GET' && path === '/api/subsidy-pools') {
+      return {
+        status: 200,
+        body: {
+          items: this.listSubsidyPools(qs('asOf'))
+            .filter((p) => !qs('subjectId') || p.subjectId === qs('subjectId'))
+            .filter((p) => !qs('projectId') ||
+              p.coveredProjectIds.length === 0 || p.coveredProjectIds.includes(qs('projectId'))),
+        },
+      };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/subsidy-pools\/([^/]+)\/balance$/))) {
+      const pool = this.getSubsidyPool(decodeURIComponent(m[1]), qs('asOf'));
+      return { status: 200, body: { ...pool, balance: pool.allocatableAmount } };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/subsidy-pools\/([^/]+)$/))) {
+      return { status: 200, body: this.getSubsidyPool(decodeURIComponent(m[1]), qs('asOf')) };
+    }
+    if (method === 'GET' && path === '/api/settlements') {
+      return {
+        status: 200,
+        body: {
+          items: this.listSettlements(qs('asOf'))
+            .filter((s) => !qs('memberId') || s.memberId === qs('memberId'))
+            .filter((s) => !qs('status') || s.status === qs('status'))
+            .filter((s) => !qs('subjectId') || s.subjectIds.includes(qs('subjectId'))),
+        },
+      };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/settlements\/([^/]+)\/status$/))) {
+      const st = this.getSettlement(decodeURIComponent(m[1]), qs('asOf'));
+      return {
+        status: 200,
+        body: {
+          settlementId: st.settlementId,
+          settlementNo: st.settlementNo,
+          status: st.status,
+          expiresAt: st.expiresAt,
+          items: st.bills.map((b) => ({
+            billId: b.billId, chargeId: b.chargeId, requestId: b.requestId,
+            status: b.status, amount: b.amount,
+            subsidyAmount: b.subsidyAmount, selfPayAmount: b.selfPayAmount,
+            subjectId: b.subjectId,
+          })),
+        },
+      };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/settlements\/([^/]+)$/))) {
+      return { status: 200, body: this.getSettlement(decodeURIComponent(m[1]), qs('asOf')) };
     }
     if (method === 'GET' && path === '/api/events') {
       return { status: 200, body: { items: this.events.slice(-200) } };
@@ -1562,6 +2665,28 @@ class Platform {
     }
     if (method === 'POST' && (m = path.match(/^\/api\/charges\/([^/]+)\/refund$/))) {
       return { status: 200, body: this.refundCharge(decodeURIComponent(m[1]), body || {}) };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/billing-subjects\/([^/]+)\/subsidy-pools$/))) {
+      const subjectId = decodeURIComponent(m[1]);
+      this.getSubject(subjectId);
+      if (body && body.subjectId !== undefined && body.subjectId !== subjectId) {
+        throw bad(`请求体 subjectId 与路径不一致: ${body.subjectId}`);
+      }
+      return { status: 201, body: this.createSubsidyPool({ ...(body || {}), subjectId }) };
+    }
+    if (method === 'POST' && path === '/api/subsidy-pools') {
+      return { status: 201, body: this.createSubsidyPool(body || {}) };
+    }
+    if (method === 'POST' && path === '/api/settlements') {
+      const out = this.createSettlement(body || {});
+      return { status: out.replayed ? 200 : 201, body: out };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/settlements\/([^/]+)\/pay$/))) {
+      return { status: 200, body: this.paySettlement(decodeURIComponent(m[1]), body || {}) };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/settlements\/([^/]+)\/cancel$/))) {
+      const out = this.cancelSettlement(decodeURIComponent(m[1]), body || {});
+      return { status: 200, body: { replayed: out.replayed, ...out.settlement } };
     }
     if (method === 'POST' && path === '/api/migrations') {
       const out = this.createMigration(body || {});
