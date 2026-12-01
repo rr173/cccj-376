@@ -1,20 +1,30 @@
-# 公益服务平台 —— 收费主体继受迁移模拟服务
+# 公益服务平台 —— 收费主体继受迁移 + 排课/报名/停课补排/签到模拟服务
 
-用内存数据模拟“机构继受另一结算主体部分有名收费项目”的完整流程：续期接受、迁移、账款、模拟支付与退款、回执查询。
+用内存数据模拟公益服务平台的完整流程：
+
+- **收费侧**：机构继受另一结算主体部分有名收费项目的完整流程——续期接受、迁移、账款、模拟支付与退款、回执查询、补助合并结账。
+- **排课侧（新增）**：运营为收费项目开设带开始时间与固定容量的场次；会员凭本人已结清且未退款账款（普通付款、补助合并结账均可）按 UTC 自然月资格报名；开课前停开自动转待补；运营批量提交带偏好的补排，按“最大安排数 → 原报名先后 → 偏好序”分配；开课时刻起签到（幂等）；退款联动撤销全部受支持报名并释放席位，已有签到的账款拒绝退款。
 
 - 运行时：Node.js 18+（仅标准库，无第三方依赖）
 - 金额单位：**分**（整数，避免浮点误差）
-- 时间：请求体可带 `asOf` / `paidAt`（ISO 字符串）模拟时钟；缺省取服务器当前时间
+- 时间：请求体可带 `asOf` / `paidAt`（ISO 字符串，时区按 UTC 换算自然月）模拟时钟；缺省取服务器当前时间
 
 ## 快速开始
 
 ```bash
-node server/index.js          # 默认 http://0.0.0.0:3000
+npm start                       # 或 node server/index.js，默认 http://0.0.0.0:3000
 PORT=8080 node server/index.js
 
-node scripts/demo.js          # 固定时钟的端到端演示（直接打印每步结果）
-node --test tests/            # 运行测试（Node 内置 test runner）
+npm run demo                    # 收费/迁移/合并结账固定时钟端到端演示
+npm run scheduling-demo         # 排课→报名→停开→批量补排→签到→退款联动演示
+
+npm test                        # node --test：自动发现 tests/ 下全部 *.test.js（58 个用例）
+npm run test:all                # 等价：node --test tests/*.test.js
+# 也可单跑：node --test tests/scheduling.test.js（21 个排课补课用例）
 ```
+
+> 说明：本机 Node v22 下 `node --test tests/`（把目录作为位置参数）会被当作模块路径而报错；
+> 不带参数的 `node --test` 会自动发现 `tests/` 中的测试文件，或用 shell 展开 `tests/*.test.js`。
 
 ## 业务规则与实现位置
 
@@ -65,6 +75,109 @@ node --test tests/            # 运行测试（Node 内置 test runner）
 
 > 交错语义：`createSettlement` / `cancelSettlement` / `paySettlement` 每次调用都先按当前时钟推进过期，再按调用时的状态判定。因此“取消 vs 到期 vs 到账”的任意交错，结果都与“以 `asOf` 排序后依次处理”一致（例如截止时刻到账视为到期后的迟到扣款）。
 
+## 排课、报名、停课补排与签到
+
+### 业务口径与实现位置
+
+| 规则 | 实现 |
+| --- | --- |
+| 运营为**收费项目**开设场次：`startAt`（ISO 开课时间）+ 固定 `capacity`（≥1 整数） | `createSession`；`POST /api/sessions` 或项目别名 `POST /api/projects/:projectId/sessions`；场次号 `ses_0001` |
+| 场次可查余位：`remainingSeats = capacity - 有效席位数`，有效席位 = `ENROLLED + CHECKED_IN` | `presentSession` 的 `occupiedSeats/checkedInCount/remainingSeats`；`GET /api/sessions`、`GET /api/sessions/:id`（支持 `?projectId=&status=&asOf=`） |
+| 会员凭**本人已结清（`PAID`）且未退款**账款报名；普通付款与补助合并结账到账后的账单都是 `PAID`，均可作凭据 | `enrollSession`：显式 `chargeId` 或省略由服务端自动选择；报名固化 `credentialChargeId` 与凭据快照（含 `settlementId`） |
+| 凭据校验：归属同一会员、同一项目、状态 `PAID`、覆盖场次开课 **UTC 自然月** | `CHARGE_MEMBER_MISMATCH` / `CHARGE_PROJECT_MISMATCH` / `CHARGE_NOT_SETTLED` / `CHARGE_MONTH_NOT_COVERED`；UTC 月由 `utcMonthOf`（ISO→UTC 取 YYYY-MM）计算，`+08:00` 跨月按 UTC 归属 |
+| 每份订阅在账款覆盖的每个 UTC 自然月有**一次上课资格**；月账覆盖单月，年账沿用 `[from,to)` 覆盖区间（如 `2026-09~2027-09` 覆盖 12 个月） | `coverageIncludesMonth`；资格键 `(subscriptionId, entitlementMonth)`，未撤销报名即占用；重复占用 → `MONTHLY_QUOTA_OCCUPIED` |
+| 普通报名使用**场次开课月份**的资格；报名即占用，签到后视为已使用 | 报名写入 `entitlementMonth = session.startMonth`；签到仅改状态，不释放资格 |
+| 同一会员在同一场次只能有一个席位 | `_memberSeatInSession`；重复 → `ALREADY_ENROLLED_IN_SESSION`；满员 → `SESSION_FULL` |
+| 只能在开课前报名（`asOf < startAt`，截止时刻即关闭） | `SESSION_STARTED`；已停开场次 → `SESSION_CANCELLED` |
+| 开课前停开：原有报名全部转 `PENDING_MAKEUP`（待补），释放原场次席位；`originalSessionId` 永不变更 | `cancelSession`：`POST /api/sessions/:id/cancel`；返回 `convertedEnrollmentIds`；重复停开幂等（`replayed:true`）；到点后停开 → `SESSION_ALREADY_STARTED`；已有签到 → `SESSION_HAS_CHECKIN` |
+| 补课可跨月，但**始终使用原报名的账款与月份资格**；目标限**同项目、尚未开始的 OPEN 正常场次** | 补排落账只改 `sessionId/status`，`credentialChargeId/entitlementMonth/originalSessionId` 不变；目标校验 `REBOOK_SESSION_PROJECT_MISMATCH` / `REBOOK_SESSION_NOT_OPEN` / `REBOOK_SESSION_STARTED` |
+| 运营一次提交一批待补报名及各自按偏好排序的可接受场次 | `rebookBatch`：`POST /api/makeups/rebook`（别名 `POST /api/rebook-batches`），体 `{asOf, operator, items:[{enrollmentId, preferences:[sessionId,...]}]}`；兼容 `rebookings/sessionIds` 等字段名 |
+| **批次含无效报名或场次引用时整体拒绝**，有效批次一次生效 | 先全量校验（报名存在且 `PENDING_MAKEUP`、场次存在/同项目/OPEN/未开始、批次内报名与偏好不重复），校验阶段零写入；分配为纯计算后统一落账 |
+| 按执行时剩余席位安排尽可能多的报名 | `_rebookMaxAssignments`：源→报名(容量1)→`(会员,场次)`对节点(容量1)→场次节点(容量=剩余席位)→汇的最大流；既有席位先扣容量，既有其他报名（含历史补排）**不参与调整且优先** |
+| 同样多方案里，按**原报名先后**（`enrollmentOrder`，即首次报名的全局顺序）逐一优先；每人优先得到**偏好更高**的场次 | 字典序贪心：先求全局最大安排数 K，再按 `enrollmentOrder` 逐个选择“仍能扩展成 K 个安排”的最高偏好场次；偏好全不可行则留待补（`UNASSIGNED / NO_FEASIBLE_SEAT`）。批次 `items` 的提交顺序不影响优先级 |
+| 同会员同场次唯一在补排中同样强制（含批次内两条待补、以及目标场已有该会员其他报名） | 流图 `(member,session)` 对节点容量 1 + 既有席位边剔除；被跳过的偏好 `preferenceRank` 反映实际命中的偏好位 |
+| 未分到的人继续待补；可再次提交批次；补排后再次停课仍凭**同一份报名**待补 | 未分配仅追加 `REBOOK_BATCH_UNASSIGNED` 历史；再次停开走同一 `cancelSession` 路径；报名 ID 与资格不变，`rebookings[]` 累积每次安排 |
+| 从开课时刻起运营可对仍在有效席位的会员确认签到；重复确认只记一次 | `POST /api/enrollments/:id/check-in` 或 `POST /api/sessions/:id/check-in`（`{enrollmentId}` 或 `{memberId}`）；`asOf >= startAt` 才开放，否则 `SESSION_NOT_STARTED`；已签到重放返回 `replayed:true` 与原 `checkedInAt` |
+| 待补/已撤销报名不能签到 | `ENROLLMENT_NOT_SEATED` / `ENROLLMENT_REVOKED` |
+| 原账款尚无任何签到时，既有退款入口成功退回**任何金额**，须同时撤销该账款支持的全部待补和未签到报名，释放仍占用席位 | 退款钩子统一在 `refundCharge` 与 `refundSettlementBill` 成功路径调用 `_revokeEnrollmentsSupportedByCharge`：报名置 `REVOKED`、`sessionId=null`、记 `refundId/revokeReason=CHARGE_REFUNDED`；响应含 `revokedEnrollmentIds`；普通账款部分退款同样触发 |
+| 只要该账款已有一次签到就拒绝退款 | `_assertChargeNoCheckedInEnrollment` → `409 REFUND_BLOCKED_BY_CHECKIN`（在任何退款校验/写入之前）；退款失败不释放报名 |
+| 其他账款即使与它共用一笔合并结账也独立处理 | 合并结账退款仍按账单（=账款）逐笔执行，撤销严格按 `credentialChargeId` 过滤；退一张账单不影响同结账其他账单的报名；带签到的账单退款同样被拦 |
+| 退款与签到/补排交错按一致业务先后生效 | 每个 API 调用同步、原子：校验通过才写状态；调用顺序即业务先后（配合 `asOf`/模拟时钟）。退款后签到→`ENROLLMENT_REVOKED`；退款后批次含该报名→整批 `REBOOK_ENROLLMENT_NOT_PENDING`；签到后退款→拒绝 |
+| API 可查看场次余位及每份报名的原场次、当前安排、签到或撤销状态 | `GET /api/enrollments`（`?memberId=&sessionId=&originalSessionId=&projectId=&status=&chargeId=&entitlementMonth=`）、`GET /api/enrollments/:id`；`GET /api/makeups` 列待补；`GET /api/rebook-batches[/:id]` 列批次结果；报名详情含 `originalSession/currentSession/checkIn/revokedAt/refundId/rebookings/history` |
+
+### 补排分配算法（确定性，可复跑）
+
+1. **校验**：整批所有 `items` 先过一遍业务校验，任一失败抛错且不写任何状态。
+2. **最大安排数 K**：把每个待补报名作为源侧容量 1 的节点；每条偏好连到 `(会员, 场次)` 对节点；对节点以容量 1 连到场次节点（保证同会员同场至多一席）；场次节点以“执行时容量 − 现有有效席位”连到汇。BFS 增广求最大流 = K。
+3. **字典序最优**：按 `enrollmentOrder`（原报名先后）排序报名；对当前报名按偏好 rank 升序枚举候选场次，把该候选加入锁定（占用容量与 `(会员,场次)` 对），用同一最大流Oracle 求剩余报名最大安排数 `f`；当 `已固定数 + 1 + f === K` 时选该候选（即不牺牲最大安排数的最高偏好）；都不可行则该报名保持待补。
+4. **一次落账**：所有决策算出后统一更新报名状态/当前场次/历史与批次记录。
+
+该算法保证：在所有安排数最多的方案中，最早报名者的结果（是否安排、命中第几偏好）字典序最优，然后是次早者，依此类推。简单的“按顺序贪心抢首选”会在“后来者只接受最早者也想要的场次”时少安排人，本实现以 K 为第一目标避免该问题（见 `tests/scheduling.test.js` 中“最大化安排数优先”用例）。
+
+### 排课接口示例
+
+开设场次（也可用 `POST /api/projects/P-A/sessions`）：
+
+```json
+POST /api/sessions
+{
+  "projectId": "P-A",
+  "title": "11 月公益课·补课场 A",
+  "startAt": "2026-11-10T10:00:00Z",
+  "capacity": 20,
+  "location": "社区活动中心 3 室",
+  "operator": "admin",
+  "asOf": "2026-10-12T00:00:00Z"
+}
+```
+
+会员报名（`chargeId` 可省略，省略时服务端自动选覆盖场次开课月的已结清账款）：
+
+```json
+POST /api/sessions/ses_0001/enrollments
+{ "memberId": "M001", "chargeId": "charge_00005", "asOf": "2026-10-05T00:00:00Z" }
+```
+
+停开（开课前）：
+
+```json
+POST /api/sessions/ses_0001/cancel
+{ "reason": "讲师临时取消", "operator": "admin", "asOf": "2026-10-10T00:00:00Z" }
+```
+
+批量补排（`preferences` 即按偏好从高到低排序的场次 ID）：
+
+```json
+POST /api/makeups/rebook
+{
+  "asOf": "2026-10-21T00:00:00Z",
+  "operator": "ops-li",
+  "items": [
+    { "enrollmentId": "enr_00003", "preferences": ["ses_0002", "ses_0005"] },
+    { "enrollmentId": "enr_00001", "preferences": ["ses_0002", "ses_0003"] }
+  ]
+}
+```
+
+响应 `summary` 与每行 `status: ASSIGNED|UNASSIGNED`、`sessionId`、`preferenceRank`；未分到的报名仍为 `PENDING_MAKEUP`。
+
+签到（开课时刻起；重复调用返回 `replayed:true`）：
+
+```json
+POST /api/enrollments/enr_00001/check-in
+{ "asOf": "2026-11-10T10:00:00Z", "operator": "ops-zhang" }
+// 或按场次+会员：POST /api/sessions/ses_0002/check-in { "memberId": "M001", "asOf": "..." }
+```
+
+退款联动沿用既有入口，无需新接口：
+
+```json
+POST /api/charges/charge_00002/refund
+{ "amount": 200000, "asOf": "2026-10-12T00:00:00Z" }
+// 200 响应新增 revokedEnrollmentIds: ["enr_00002","enr_00007", ...]
+// 若该账款已有签到 → 409 REFUND_BLOCKED_BY_CHECKIN，报名与席位均不变
+```
+
 ### 迁移生效月与期间口径
 
 - 月度账期：`coverage = { from: 'YYYY-MM', to: 'YYYY-MM' }`
@@ -99,8 +212,14 @@ node --test tests/            # 运行测试（Node 内置 test runner）
 | GET | `/api/settlements?memberId=&status=&subjectId=` | 合并结账单列表 |
 | GET | `/api/settlements/:id` | 结账详情（账单、现金回执、迟到扣款、退款） |
 | GET | `/api/settlements/:id/status` | 结账状态（含各账单状态） |
+| GET | `/api/sessions?projectId=&status=&asOf=` | 场次列表（含余位/占用/签到数） |
+| GET | `/api/sessions/:id` | 场次详情（余位、当前席位报名、停开信息、原属本场的待补数） |
+| GET | `/api/enrollments?memberId=&sessionId=&originalSessionId=&projectId=&status=&chargeId=&entitlementMonth=` | 报名列表（原场次/当前安排/签到/撤销状态） |
+| GET | `/api/enrollments/:id` | 单份报名详情（凭据账款、资格月、偏好与补排历史、签到/撤销） |
+| GET | `/api/makeups` | 全部待补（`PENDING_MAKEUP`）报名 |
+| GET | `/api/rebook-batches`、`/api/rebook-batches/:id` | 补排批次列表与单批结果 |
 | GET | `/api/migrations`、`/api/migrations/:id` | 迁移详情 |
-| GET | `/api/events` | 事件日志（最近 200 条） |
+| GET | `/api/events` | 事件日志（最近 200 条，含 `session.*`/`enrollment.*`/`makeup.*`） |
 
 ### 操作
 
@@ -119,6 +238,13 @@ node --test tests/            # 运行测试（Node 内置 test runner）
 | POST | `/api/settlements` | 创建补助合并结账单（锁定占用，10 分钟有效） |
 | POST | `/api/settlements/:id/pay` | 模拟渠道到账通知（含迟到扣款原路退回） |
 | POST | `/api/settlements/:id/cancel` | 取消结账单并释放占用 |
+| POST | `/api/sessions` | 运营开设场次（`projectId/startAt/capacity`） |
+| POST | `/api/projects/:projectId/sessions` | 同上（项目在路径，请求体 `projectId` 须一致） |
+| POST | `/api/sessions/:id/enrollments` | 会员报名（`memberId` + 可选 `chargeId` + `asOf`） |
+| POST | `/api/sessions/:id/cancel` | 开课前停开：在场报名全部转待补 |
+| POST | `/api/sessions/:id/check-in` | 场次维度签到（`enrollmentId` 或 `memberId`） |
+| POST | `/api/enrollments/:id/check-in` | 报名维度签到（重复确认幂等） |
+| POST | `/api/makeups/rebook` | 批次补排（整批校验、字典序最优分配，一次生效）；别名 `POST /api/rebook-batches` |
 
 ## 请求示例
 
@@ -238,6 +364,13 @@ POST /api/settlements/stl_00001/pay
 
 常见状态码：`400 INVALID_REQUEST`、`404 NOT_FOUND`、`409`（业务冲突，如 `DUPLICATE_MIGRATION`、`ACCEPTED_AMOUNT_LOCKED`、`REFUND_CHANNEL_MISMATCH`、`SUBSIDY_POOL_MISMATCH`、`SUBSIDY_POOL_INSUFFICIENT`、`PAYMENT_REQUEST_OCCUPIED`、`SETTLEMENT_NO_CONFLICT`）。
 
+排课/补课相关冲突码（均为 `409`，除标注 `400/404` 外）：
+
+- 报名凭据：`CHARGE_NOT_SETTLED`（账款未结清/已退款/被结账占用）、`CHARGE_MEMBER_MISMATCH`、`CHARGE_PROJECT_MISMATCH`、`CHARGE_MONTH_NOT_COVERED`、`ELIGIBLE_ENTITLEMENT_NOT_FOUND`、`MONTHLY_QUOTA_OCCUPIED`
+- 席位与时间：`ALREADY_ENROLLED_IN_SESSION`、`SESSION_FULL`、`SESSION_STARTED`（开课后报名/停开边界）、`SESSION_CANCELLED`、`SESSION_ALREADY_STARTED`、`SESSION_HAS_CHECKIN`、`SESSION_NOT_STARTED`（签到早于开课）、`ENROLLMENT_NOT_SEATED`（待补签到）、`ENROLLMENT_REVOKED`（退款撤销后签到）
+- 补排批次：`REBOOK_ENROLLMENT_NOT_PENDING`（含已分配/已签到/已撤销报名）、`REBOOK_SESSION_PROJECT_MISMATCH`、`REBOOK_SESSION_NOT_OPEN`、`REBOOK_SESSION_STARTED`；场次/报名不存在为 `404 NOT_FOUND`；批次结构、重复报名/偏好为 `400 INVALID_REQUEST`。任一校验失败整批拒绝、零改动
+- 退款联动：`REFUND_BLOCKED_BY_CHECKIN`（该账款已有一次签到，任何退款入口拒绝；退款失败不释放报名）
+
 ## 种子数据
 
 | 主体 | 说明 |
@@ -263,8 +396,24 @@ POST /api/settlements/stl_00001/pay
 ## 目录
 
 ```
-server/app.js       领域逻辑 + 路由（Platform.handle 可直接在测试中调用）
-server/index.js     HTTP 启动入口
-scripts/demo.js     固定时钟端到端演示（含补助合并结账）
-tests/              node:test 测试（platform / edge / settlement）
+package.json                       npm 脚本（start/demo/scheduling-demo/test）
+server/app.js                      领域逻辑 + 路由（Platform.handle 可直接在测试中调用）
+server/index.js                    HTTP 启动入口
+scripts/demo.js                    收费/迁移/合并结账固定时钟端到端演示
+scripts/scheduling-demo.js         排课/报名/停开/批量补排/签到/退款联动演示（断言失败即非零退出）
+tests/platform.test.js             迁移、续期、退款、并发等测试（37 例）
+tests/edge.test.js                 边界与 HTTP 层测试
+tests/settlement.test.js           补助合并结账测试
+tests/scheduling.test.js           排课/资格/停开/补排算法/签到/退款联动/HTTP/别名（21 例）
 ```
+
+### 复跑方式
+
+```bash
+npm test                 # 自动发现 tests/*.test.js，当前共 58 个用例全部通过
+node --test tests/scheduling.test.js   # 只跑排课补课套件
+npm run scheduling-demo  # 打印完整业务故事并执行关键断言
+```
+
+测试与演示均使用可注入的模拟时钟（`new Platform({ clock })` 或请求体 `asOf/paidAt`），
+不依赖网络与真实时间，可任意重复运行；每次新建 `Platform` 即回到种子状态。

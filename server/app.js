@@ -45,6 +45,72 @@ const SETTLEMENT_CANCELLED = 'CANCELLED';
 // 合并结账占用有效期为 10 分钟（截止时刻即视为到期）
 const SETTLEMENT_TTL_MS = 10 * 60 * 1000;
 
+// 排课场次状态
+const SESSION_OPEN = 'OPEN';             // 正常场次（可报名 / 可作为补课目标）
+const SESSION_CANCELLED = 'CANCELLED';   // 开课前停开
+
+// 报名状态
+const ENR_ENROLLED = 'ENROLLED';             // 已占有效席位、未签到
+const ENR_CHECKED_IN = 'CHECKED_IN';         // 已签到（月度资格视为已使用）
+const ENR_PENDING_MAKEUP = 'PENDING_MAKEUP'; // 原场次停开，转为待补
+const ENR_REVOKED = 'REVOKED';               // 凭据账款退款，报名被撤销
+
+// UTC 自然月（YYYY-MM）：按 ISO 时间换算到 UTC 后取年月
+function utcMonthOf(iso) {
+  return new Date(iso).toISOString().slice(0, 7);
+}
+
+/**
+ * 账款覆盖区间是否包含某个 UTC 自然月。
+ * 月账 coverage = { from: 'YYYY-MM', to: 'YYYY-MM' } 且 from === to（单月）；
+ * 年账沿用 [from, to) 语义（如 2026-09 ~ 2027-09 覆盖 2026-09..2027-08 共 12 个月）。
+ */
+function coverageIncludesMonth(coverage, month) {
+  if (!coverage || !coverage.from) return false;
+  if (coverage.from === coverage.to) return coverage.from === month;
+  return coverage.from <= month && month < coverage.to;
+}
+
+/**
+ * 容量约束 + (会员, 场次) 唯一约束下的最大匹配（Ford-Fulkerson / BFS 增广）。
+ * 图结构：源 -> 报名(容量1) -> (会员,场次) 对节点 -> 场次节点(容量=剩余席位) -> 汇。
+ * “对节点 -> 场次”容量为 1，保证同一会员在同一场次至多安排一个席位。
+ * graph: Map<nodeId, Array<{to, cap, rev}>>
+ */
+function maxFlowValue(graph, source, sink) {
+  let flow = 0;
+  for (;;) {
+    const parent = new Map();
+    parent.set(source, null);
+    const queue = [source];
+    while (queue.length > 0 && !parent.has(sink)) {
+      const u = queue.shift();
+      const edges = graph.get(u) || [];
+      for (let idx = 0; idx < edges.length; idx += 1) {
+        const edge = edges[idx];
+        if (edge.cap > 0 && !parent.has(edge.to)) {
+          parent.set(edge.to, { u, idx });
+          queue.push(edge.to);
+        }
+      }
+    }
+    if (!parent.has(sink)) break;
+    let aug = Infinity;
+    for (let v = sink; v !== source; v = parent.get(v).u) {
+      const { u, idx } = parent.get(v);
+      aug = Math.min(aug, graph.get(u)[idx].cap);
+    }
+    for (let v = sink; v !== source; v = parent.get(v).u) {
+      const { u, idx } = parent.get(v);
+      const edge = graph.get(u)[idx];
+      edge.cap -= aug;
+      graph.get(edge.to)[edge.rev].cap += aug;
+    }
+    flow += aug;
+  }
+  return flow;
+}
+
 class ApiError extends Error {
   constructor(status, code, message) {
     super(message);
@@ -115,6 +181,12 @@ class Platform {
     this.settlementByNo = new Map(); // settlementNo -> settlement
     this.settlementBillRefunds = new Map(); // chargeId -> { refund, receipt }
     this.externalRefIndex = new Map(); // externalRef -> { type, id, paymentId }
+
+    // 排课 / 报名 / 停课补排 / 签到
+    this.sessions = new Map(); // sessionId -> session
+    this.enrollments = new Map(); // enrollmentId -> enrollment
+    this.rebookBatches = new Map(); // batchId -> batch result
+    this.enrollmentOrderSeq = 0; // 原报名先后（全局单调，含跨批次）
 
     this._seed();
   }
@@ -1230,6 +1302,9 @@ class Platform {
     const prior = this.settlementBillRefunds.get(chargeId);
     if (prior) return this._presentBillRefundResult(prior, true);
 
+    // 该账单（账款）已有签到 → 即使与其他账单共用一笔合并结账，也只拒绝本账单退款
+    this._assertChargeNoCheckedInEnrollment(charge);
+
     const st = this.settlements.get(charge.settlementId);
     const bill = st.bills.find((b) => b.chargeId === chargeId);
     const amount = optInt(body, 'amount') ?? charge.paidAmount;
@@ -1245,7 +1320,7 @@ class Platform {
       throw conflict('REFUND_RECEIPT_MISMATCH', `原渠道现金流水应为 ${bill.cashExternalRef}，收到 ${requestedRef}`);
     }
 
-    const requestedAt = this.now();
+    const requestedAt = this.at(body.asOf, 'asOf');
     const refundId = `REF-${String(this.refunds.size + 1).padStart(4, '0')}`;
     const refundReceiptId = this.nextId('rcpt_', 5);
     const subjectId = bill.subjectId;
@@ -1354,11 +1429,16 @@ class Platform {
     st.refundedSubsidyAmount = (st.refundedSubsidyAmount || 0) + bill.subsidyAmount;
     st.refundedSelfPayAmount = (st.refundedSelfPayAmount || 0) + bill.selfPayAmount;
 
-    const record = { refund, receipt: refundReceipt, subsidyReceipt };
+    // 仅撤销本账单（本账款）支持的报名；同一合并结账中的其他账单独立处理
+    const revokedEnrollmentIds = this._revokeEnrollmentsSupportedByCharge(charge, { refundId, at: requestedAt });
+    refund.revokedEnrollmentIds = [...revokedEnrollmentIds];
+
+    const record = { refund, receipt: refundReceipt, subsidyReceipt, revokedEnrollmentIds };
     this.settlementBillRefunds.set(chargeId, record);
     this.log('settlement.billRefunded', {
       refundId, settlementId: st.settlementId, chargeId,
       subsidyAmount: bill.subsidyAmount, selfPayAmount: bill.selfPayAmount,
+      revokedEnrollmentIds,
     });
     return this._presentBillRefundResult(record, false);
   }
@@ -1369,6 +1449,7 @@ class Platform {
       refund: clone(record.refund),
       receipt: clone(record.receipt),
       ...(record.subsidyReceipt ? { subsidyReceipt: clone(record.subsidyReceipt) } : {}),
+      revokedEnrollmentIds: [...(record.revokedEnrollmentIds || [])],
     };
   }
 
@@ -2073,6 +2154,8 @@ class Platform {
 
   refundCharge(chargeId, body = {}) {
     const charge = this.getCharge(chargeId);
+    // 排课联动前置：该账款只要已有一次签到，任何退款入口（含合并结账账单）都拒绝
+    this._assertChargeNoCheckedInEnrollment(charge);
     // 合并结账中的账单：财务按账单全额退款（补助回原池、自付沿原现金流水退回）
     if (charge.settlementId) return this.refundSettlementBill(chargeId, body);
     if (charge.status !== ST_PAID) throw conflict('REFUND_NOT_ALLOWED', '只有已扣款的账款才能退款');
@@ -2101,7 +2184,7 @@ class Platform {
     const subject = this.subjectSnapshot(subjectId);
     const refundId = `REF-${String(this.refunds.size + 1).padStart(4, '0')}`;
     const receiptId = this.nextId('rcpt_', 5);
-    const requestedAt = this.now();
+    const requestedAt = this.at(body.asOf ?? body.refundedAt, 'asOf');
     const refundReceipt = {
       receiptId,
       kind: 'REFUND',
@@ -2153,8 +2236,13 @@ class Platform {
     charge.status = amount === charge.paidAmount ? ST_REFUNDED : ST_PARTIAL_REFUNDED;
     const invoice = this.invoices.get(charge.invoiceId);
     if (invoice) invoice.status = 'REFUNDED';
-    this.log('refund.succeeded', { refundId, chargeId, subjectId, amount, channel: refund.channel });
-    return { refund: clone(refund), receipt: clone(refundReceipt) };
+    // 退款成功后联动撤销该账款支持的全部待补/未签到报名并释放席位
+    const revokedEnrollmentIds = this._revokeEnrollmentsSupportedByCharge(charge, { refundId, at: requestedAt });
+    refund.revokedEnrollmentIds = [...revokedEnrollmentIds];
+    this.log('refund.succeeded', {
+      refundId, chargeId, subjectId, amount, channel: refund.channel, revokedEnrollmentIds,
+    });
+    return { refund: clone(refund), receipt: clone(refundReceipt), revokedEnrollmentIds };
   }
 
   // -- 定价 ------------------------------------------------------------------
@@ -2185,6 +2273,726 @@ class Platform {
       version: next.version,
       note: '按主体独立定价，只影响此后新开出的账款；已接受的续期按承诺金额锁定。',
     };
+  }
+
+  // -- 排课 / 报名 / 停课补排 / 签到 -----------------------------------------
+  //
+  // 资格口径（与 README「排课与补课」一节逐条对应）：
+  //   - 运营为收费项目开设带开始时间 startAt 与固定容量 capacity 的场次；
+  //   - 会员凭本人「已结清 PAID 且未退款」的账款报名；普通单笔付款与补助合并
+  //     结账到账后的账款都是 PAID，均可作为凭据，enrollment.credentialChargeId
+  //     在报名时固化，补课始终沿用；
+  //   - 每份订阅在账款覆盖的每个 UTC 自然月有一次上课资格：月账覆盖单月，
+  //     年账沿用 [from,to) 覆盖区间；普通报名占用「场次开课 UTC 月」资格，
+  //     报名即占用，签到后视为已使用；
+  //   - 同一会员在同一场次只能有一个有效席位；
+  //   - 开课前停开：在场报名全部转 PENDING_MAKEUP（待补），释放原场次席位，
+  //     originalSessionId 永不变更；补课可跨月，但仍用原账款与原月份资格，
+  //     目标限同项目、执行时尚未开始的 OPEN 正常场次；
+  //   - 批次补排先全量校验（任一报名/场次引用无效 → 整批拒绝、零改动），
+  //     再按「安排数最大 → 原报名先后 → 个人偏好排序」求字典序最优匹配，
+  //     席位按执行时剩余量计算；已有其他报名（含历史补排）不参与调整且优先；
+  //   - 签到从 startAt 起开放，重复确认只记一次；账款已有任一签到即拒绝退款；
+  //   - 退款成功（任意金额）即撤销该账款支持的全部待补/未签到报名并释放席位；
+  //     合并结账中各账单（账款）独立处理，共用一笔现金回执不影响隔离性。
+
+  getSession(id) {
+    const s = this.sessions.get(id);
+    if (!s) throw notFound(`场次不存在: ${id}`);
+    return s;
+  }
+
+  getEnrollment(id) {
+    const e = this.enrollments.get(id);
+    if (!e) throw notFound(`报名记录不存在: ${id}`);
+    return e;
+  }
+
+  /** 场次当前仍占席位的报名（ENROLLED / CHECKED_IN）。 */
+  _sessionHolders(session) {
+    return [...this.enrollments.values()].filter((e) =>
+      e.sessionId === session.sessionId &&
+      (e.status === ENR_ENROLLED || e.status === ENR_CHECKED_IN));
+  }
+
+  /** 同一会员在同一场次是否已有有效席位（可排除某条报名自身）。 */
+  _memberSeatInSession(memberId, sessionId, excludeEnrollmentId = null) {
+    return [...this.enrollments.values()].find((e) =>
+      e.memberId === memberId &&
+      e.sessionId === sessionId &&
+      e.enrollmentId !== excludeEnrollmentId &&
+      (e.status === ENR_ENROLLED || e.status === ENR_CHECKED_IN)) || null;
+  }
+
+  /** 某订阅某 UTC 月的资格是否已被一条未撤销报名占用。 */
+  _quotaEnrollment(subscriptionId, month, excludeEnrollmentId = null) {
+    return [...this.enrollments.values()].find((e) =>
+      e.subscriptionId === subscriptionId &&
+      e.entitlementMonth === month &&
+      e.enrollmentId !== excludeEnrollmentId &&
+      e.status !== ENR_REVOKED) || null;
+  }
+
+  createSession(body = {}) {
+    const projectId = reqStr(body, 'projectId');
+    const project = this.getProject(projectId);
+    let startAtRaw = null;
+    for (const key of ['startAt', 'startsAt', 'startTime']) {
+      if (isNonEmptyString(body[key])) { startAtRaw = body[key]; break; }
+    }
+    if (!startAtRaw) throw bad('缺少或非法的字段: startAt（ISO 时间字符串）');
+    const startAt = this.at(startAtRaw, 'startAt');
+    const capacity = reqInt(body, 'capacity', { min: 1 });
+    const asOf = this.at(body.asOf);
+    const sessionId = this.nextId('ses_', 4);
+    const session = {
+      sessionId,
+      projectId,
+      projectSnapshot: { projectId, name: project.name },
+      title: optStr(body, 'title') || optStr(body, 'name') || `${project.name}·场次`,
+      startAt,
+      startMonth: utcMonthOf(startAt),
+      capacity,
+      location: optStr(body, 'location') || null,
+      note: optStr(body, 'note') || null,
+      status: SESSION_OPEN,
+      createdAt: asOf,
+      createdBy: optStr(body, 'operator') || 'admin',
+      cancelledAt: null,
+      cancelReason: null,
+      cancelledBy: null,
+      cancelledEnrollmentIds: [],
+      enrollmentIds: [],
+      batchSeq: 0,
+      _seq: ++this.seq,
+    };
+    this.sessions.set(sessionId, session);
+    this.log('session.created', {
+      sessionId, projectId, startAt, startMonth: session.startMonth, capacity,
+    });
+    return { replayed: false, session: this.presentSession(session, asOf) };
+  }
+
+  listSessions(query = {}) {
+    const at = this.at(query.asOf, 'asOf');
+    return [...this.sessions.values()]
+      .filter((s) => (!query.projectId || s.projectId === query.projectId))
+      .filter((s) => (!query.status || s.status === query.status))
+      .sort((a, b) => (a.startAt === b.startAt ? a._seq - b._seq : (a.startAt < b.startAt ? -1 : 1)))
+      .map((s) => this.presentSession(s, at));
+  }
+
+  enrollSession(sessionId, body = {}) {
+    const session = this.getSession(sessionId);
+    const asOf = this.at(body.asOf);
+    const memberId = reqStr(body, 'memberId');
+    const member = this.members.get(memberId);
+    if (!member) throw notFound(`会员不存在: ${memberId}`);
+
+    if (session.status !== SESSION_OPEN) {
+      throw conflict('SESSION_CANCELLED', `场次 ${sessionId} 已停开（状态 ${session.status}），不能报名`);
+    }
+    if (Date.parse(asOf) >= Date.parse(session.startAt)) {
+      throw conflict('SESSION_STARTED', `场次 ${sessionId} 已于 ${session.startAt} 开课；报名须在开课前提交`);
+    }
+    const month = session.startMonth || utcMonthOf(session.startAt);
+
+    // 选择凭据账款：显式 chargeId 必须满足归属/项目/结清未退/覆盖开课月；
+    // 未显式指定时，在该会员本项目、覆盖该月的已结清账款中选第一张资格空闲者。
+    let charge;
+    const explicitChargeId = optStr(body, 'chargeId');
+    if (explicitChargeId) {
+      charge = this.getCharge(explicitChargeId);
+      if (charge.memberId !== memberId) {
+        throw conflict('CHARGE_MEMBER_MISMATCH', `账款 ${charge.chargeId} 不属于会员 ${memberId}`);
+      }
+      if (charge.projectId !== session.projectId) {
+        throw conflict('CHARGE_PROJECT_MISMATCH', `账款 ${charge.chargeId} 属于项目 ${charge.projectId}，不能用于项目 ${session.projectId} 的场次`);
+      }
+      if (charge.status !== ST_PAID) {
+        throw conflict('CHARGE_NOT_SETTLED', `账款 ${charge.chargeId} 当前状态为 ${charge.status}；报名凭据须为已结清且未退款（PAID）账款`);
+      }
+      if (!coverageIncludesMonth(charge.coverage, month)) {
+        throw conflict('CHARGE_MONTH_NOT_COVERED',
+          `账款 ${charge.chargeId} 覆盖 ${charge.coverage.from}~${charge.coverage.to}，不含场次开课 UTC 月 ${month}`);
+      }
+    } else {
+      const candidates = [...this.charges.values()]
+        .filter((c) => c.memberId === memberId &&
+          c.projectId === session.projectId &&
+          c.status === ST_PAID &&
+          coverageIncludesMonth(c.coverage, month))
+        .sort((a, b) => a._seq - b._seq);
+      if (!candidates.length) {
+        throw conflict('ELIGIBLE_ENTITLEMENT_NOT_FOUND',
+          `会员 ${memberId} 没有覆盖 UTC 月 ${month} 的已结清未退款 ${session.projectId} 账款，不能报名`);
+      }
+      charge = candidates.find((c) => !this._quotaEnrollment(c.subscriptionId, month));
+      if (!charge) {
+        throw conflict('MONTHLY_QUOTA_OCCUPIED', `会员 ${memberId} 可覆盖 ${month} 的订阅资格均已被报名占用`);
+      }
+    }
+
+    // 同一会员同一场次只能有一个席位
+    const seatOwner = this._memberSeatInSession(memberId, session.sessionId);
+    if (seatOwner) {
+      throw conflict('ALREADY_ENROLLED_IN_SESSION',
+        `会员 ${memberId} 在场次 ${session.sessionId} 已有席位（报名 ${seatOwner.enrollmentId}，${seatOwner.status}）`);
+    }
+    // 每份订阅每个 UTC 自然月一次资格（报名即占用）
+    const quotaOwner = this._quotaEnrollment(charge.subscriptionId, month);
+    if (quotaOwner) {
+      throw conflict('MONTHLY_QUOTA_OCCUPIED',
+        `订阅 ${charge.subscriptionId} 的 ${month} 上课资格已被报名 ${quotaOwner.enrollmentId} 占用`);
+    }
+    // 固定容量
+    const holders = this._sessionHolders(session);
+    if (holders.length >= session.capacity) {
+      throw conflict('SESSION_FULL', `场次 ${session.sessionId} 固定容量 ${session.capacity} 已满（剩余席位 0）`);
+    }
+
+    const enrollmentId = this.nextId('enr_', 5);
+    const enrollmentOrder = ++this.enrollmentOrderSeq;
+    const enrollment = {
+      enrollmentId,
+      enrollmentOrder,
+      memberId,
+      memberSnapshot: { memberId, name: member.name },
+      projectId: session.projectId,
+      projectSnapshot: session.projectSnapshot,
+      subscriptionId: charge.subscriptionId,
+      credentialChargeId: charge.chargeId,
+      credentialSnapshot: {
+        chargeId: charge.chargeId,
+        amount: charge.amount,
+        kind: charge.kind,
+        coverage: clone(charge.coverage),
+        fundingSubjectId: charge.fundingSubjectId,
+        paymentId: charge.paymentId || null,
+        settlementId: charge.settlementId || null,
+        paymentChannel: charge.paymentChannel || null,
+      },
+      entitlementMonth: month,
+      originalSessionId: session.sessionId,
+      sessionId: session.sessionId,
+      status: ENR_ENROLLED,
+      enrolledAt: asOf,
+      checkIn: null,
+      checkedInAt: null,
+      becamePendingAt: null,
+      batchId: null,
+      lastBatchId: null,
+      revokedAt: null,
+      revokeReason: null,
+      refundId: null,
+      rebookings: [],
+      history: [
+        { type: 'ENROLLED', at: asOf, sessionId: session.sessionId, chargeId: charge.chargeId, month },
+      ],
+      createdAt: this.now(),
+      _seq: ++this.seq,
+    };
+    this.enrollments.set(enrollmentId, enrollment);
+    session.enrollmentIds.push(enrollmentId);
+    this.log('enrollment.created', {
+      enrollmentId, enrollmentOrder, memberId, sessionId: session.sessionId,
+      chargeId: charge.chargeId, month,
+    });
+    return { replayed: false, enrollment: this.presentEnrollment(enrollment), session: this.presentSession(session, asOf) };
+  }
+
+  listEnrollments(query = {}) {
+    return [...this.enrollments.values()]
+      .filter((e) => (!query.memberId || e.memberId === query.memberId))
+      .filter((e) => (!query.sessionId || e.sessionId === query.sessionId))
+      .filter((e) => (!query.originalSessionId || e.originalSessionId === query.originalSessionId))
+      .filter((e) => (!query.projectId || e.projectId === query.projectId))
+      .filter((e) => (!query.status || e.status === query.status))
+      .filter((e) => (!query.chargeId || e.credentialChargeId === query.chargeId))
+      .filter((e) => (!query.entitlementMonth || e.entitlementMonth === query.entitlementMonth))
+      .sort((a, b) => a.enrollmentOrder - b.enrollmentOrder)
+      .map((e) => this.presentEnrollment(e));
+  }
+
+  /** 开课前停开：在场全部 ENROLLED 报名转为待补，席位立即释放。重复停开幂等。 */
+  cancelSession(sessionId, body = {}) {
+    const session = this.getSession(sessionId);
+    const asOf = this.at(body.asOf);
+    if (session.status === SESSION_CANCELLED) {
+      return {
+        replayed: true,
+        session: this.presentSession(session, asOf),
+        convertedEnrollmentIds: [...session.cancelledEnrollmentIds],
+      };
+    }
+    if (Date.parse(asOf) >= Date.parse(session.startAt)) {
+      throw conflict('SESSION_ALREADY_STARTED',
+        `场次 ${sessionId} 开课时刻为 ${session.startAt}，执行时刻 ${asOf} 已到开课时间；只有开课前的停开才会把报名转为待补`);
+    }
+    const checked = this._sessionHolders(session).filter((e) => e.status === ENR_CHECKED_IN);
+    if (checked.length) {
+      throw conflict('SESSION_HAS_CHECKIN', `场次 ${sessionId} 已有 ${checked.length} 条签到，不能停开`);
+    }
+    const reason = optStr(body, 'reason') || null;
+    session.status = SESSION_CANCELLED;
+    session.cancelledAt = asOf;
+    session.cancelReason = reason;
+    session.cancelledBy = optStr(body, 'operator') || 'admin';
+
+    const convertedEnrollmentIds = [];
+    for (const e of this._sessionHolders(session)) {
+      e.status = ENR_PENDING_MAKEUP;
+      e.sessionId = null; // 释放原场次席位
+      e.becamePendingAt = asOf;
+      e.history.push({ type: 'SESSION_CANCELLED', at: asOf, sessionId: session.sessionId, reason });
+      session.cancelledEnrollmentIds.push(e.enrollmentId);
+      convertedEnrollmentIds.push(e.enrollmentId);
+    }
+    this.log('session.cancelled', { sessionId, at: asOf, converted: convertedEnrollmentIds, reason });
+    return {
+      replayed: false,
+      session: this.presentSession(session, asOf),
+      convertedEnrollmentIds,
+    };
+  }
+
+  /** 运营对仍在有效席位的会员确认签到；重复确认只记一次（幂等返回原记录）。 */
+  checkInEnrollment(enrollmentId, body = {}) {
+    const e = this.getEnrollment(enrollmentId);
+    const asOf = this.at(body.asOf ?? body.checkedAt, 'asOf');
+    if (e.status === ENR_REVOKED) {
+      throw conflict('ENROLLMENT_REVOKED',
+        `报名 ${enrollmentId} 已因账款 ${e.refundId || e.revokedAt} 退款被撤销，不能签到`);
+    }
+    if (e.status === ENR_PENDING_MAKEUP) {
+      throw conflict('ENROLLMENT_NOT_SEATED', `报名 ${enrollmentId} 仍为待补状态，尚未安排有效场次，不能签到`);
+    }
+    if (e.status === ENR_CHECKED_IN) {
+      return { replayed: true, enrollment: this.presentEnrollment(e), checkIn: clone(e.checkIn) };
+    }
+    const session = this.sessions.get(e.sessionId);
+    if (!session || session.status !== SESSION_OPEN) {
+      throw conflict('SESSION_NOT_AVAILABLE', `报名 ${enrollmentId} 的当前场次不可用`);
+    }
+    if (Date.parse(asOf) < Date.parse(session.startAt)) {
+      throw conflict('SESSION_NOT_STARTED',
+        `场次 ${session.sessionId} 开课时刻为 ${session.startAt}；签到从开课时刻起开放（当前 ${asOf}）`);
+    }
+    const operator = optStr(body, 'operator') || 'admin';
+    e.status = ENR_CHECKED_IN;
+    e.checkedInAt = asOf;
+    e.checkIn = { at: asOf, operator, recordedAt: this.now() };
+    e.history.push({ type: 'CHECKED_IN', at: asOf, operator });
+    this.log('enrollment.checkedIn', { enrollmentId, sessionId: session.sessionId, at: asOf, operator });
+    return { replayed: false, enrollment: this.presentEnrollment(e), session: this.presentSession(session, asOf) };
+  }
+
+  /** 场次维度签到：给出 enrollmentId，或给出 memberId（定位该场有效席位）。 */
+  checkInAtSession(sessionId, body = {}) {
+    const session = this.getSession(sessionId);
+    let enrollmentId = optStr(body, 'enrollmentId');
+    if (!enrollmentId) {
+      const memberId = reqStr(body, 'memberId');
+      const holder = this._sessionHolders(session).find((e) => e.memberId === memberId);
+      if (!holder) throw notFound(`会员 ${memberId} 在场次 ${sessionId} 没有有效席位的报名`);
+      enrollmentId = holder.enrollmentId;
+    }
+    return this.checkInEnrollment(enrollmentId, body);
+  }
+
+  /**
+   * 批次补排。
+   * 1) 全量校验：报名必须存在且 PENDING_MAKEUP；偏好场次必须存在、同项目、
+   *    OPEN、执行时刻尚未开始；批次内报名/偏好不重复。任一失败 → 整体拒绝，
+   *    不产生任何状态变化。
+   * 2) 纯计算求最优方案：先最大化安排数 K（容量 + 同会员同场唯一）；再按
+   *    enrollmentOrder（原报名先后）逐一做字典序贪心——为当前报名选择仍能
+   *    扩展成 K 个安排的最高偏好场次，否则留待补。
+   * 3) 一次性提交：所有决策同时落账。
+   */
+  rebookBatch(body = {}) {
+    const asOf = this.at(body.asOf ?? body.executedAt, 'asOf');
+    const rawItems = Array.isArray(body.items) ? body.items
+      : Array.isArray(body.rebookings) ? body.rebookings
+        : Array.isArray(body.batch) ? body.batch : null;
+    if (!rawItems) throw bad('缺少 items 数组：每项为 { enrollmentId, preferences: [sessionId, ...] }');
+    if (rawItems.length === 0) throw bad('items 必须是非空数组');
+    const operator = optStr(body, 'operator') || 'admin';
+
+    const validated = rawItems.map((raw, index) => {
+      if (!raw || typeof raw !== 'object') throw bad(`items[${index}] 必须是对象`);
+      const enrollmentId = isNonEmptyString(raw.enrollmentId) ? raw.enrollmentId
+        : (isNonEmptyString(raw.enrollment) ? raw.enrollment : raw.id);
+      if (!isNonEmptyString(enrollmentId)) throw bad(`items[${index}] 缺少 enrollmentId`);
+      const e = this.enrollments.get(enrollmentId);
+      if (!e) throw notFound(`待补报名不存在: ${enrollmentId}`);
+      if (e.status !== ENR_PENDING_MAKEUP) {
+        throw conflict('REBOOK_ENROLLMENT_NOT_PENDING',
+          `报名 ${enrollmentId} 当前状态为 ${e.status}；只有 PENDING_MAKEUP 的待补报名可以提交补排`);
+      }
+      let rawPrefs = raw.preferences ?? raw.preferredSessionIds ?? raw.sessionIds ?? raw.sessions;
+      if (rawPrefs === undefined || rawPrefs === null) rawPrefs = [];
+      if (!Array.isArray(rawPrefs)) throw bad(`items[${index}].preferences 必须是按偏好排序的场次 ID 数组`);
+      const seenPref = new Set();
+      const prefs = rawPrefs.map((p, rank) => {
+        let sid = null;
+        if (typeof p === 'string') sid = p;
+        else if (p && typeof p === 'object') sid = p.sessionId ?? p.session ?? null;
+        if (!isNonEmptyString(sid)) throw bad(`items[${index}].preferences[${rank}] 必须是非空场次 ID`);
+        if (seenPref.has(sid)) throw bad(`items[${index}] 的偏好场次重复: ${sid}`);
+        seenPref.add(sid);
+        const s = this.sessions.get(sid);
+        if (!s) throw notFound(`补排目标场次不存在: ${sid}`);
+        if (s.projectId !== e.projectId) {
+          throw conflict('REBOOK_SESSION_PROJECT_MISMATCH',
+            `报名 ${e.enrollmentId} 属于项目 ${e.projectId}，偏好场次 ${sid} 属于项目 ${s.projectId}；补课限同项目`);
+        }
+        if (s.status !== SESSION_OPEN) {
+          throw conflict('REBOOK_SESSION_NOT_OPEN',
+            `补课目标场次 ${sid} 状态为 ${s.status}；只能选择尚未停开的正常（OPEN）场次`);
+        }
+        if (Date.parse(asOf) >= Date.parse(s.startAt)) {
+          throw conflict('REBOOK_SESSION_STARTED',
+            `补课目标场次 ${sid} 开始于 ${s.startAt}，批次执行时刻 ${asOf} 已到/超过开课时间；只能安排尚未开始的场次`);
+        }
+        return { sessionId: sid, session: s, rank };
+      });
+      return { index, raw, e, prefs };
+    });
+
+    const seenEnrollment = new Set();
+    for (const v of validated) {
+      if (seenEnrollment.has(v.e.enrollmentId)) {
+        throw bad(`批次中同一待补报名重复出现: ${v.e.enrollmentId}`);
+      }
+      seenEnrollment.add(v.e.enrollmentId);
+    }
+
+    // 优先级：原报名先后（enrollmentOrder），ID 作为确定性兜底
+    const ordered = [...validated].sort((a, b) =>
+      a.e.enrollmentOrder - b.e.enrollmentOrder ||
+      (a.e.enrollmentId < b.e.enrollmentId ? -1 : a.e.enrollmentId > b.e.enrollmentId ? 1 : 0));
+
+    const K = this._rebookMaxAssignments(ordered, []);
+    const decision = new Map(); // enrollmentId -> { sessionId, rank } | null
+    const locks = []; // 已确定的安排 { memberId, sessionId, enrollmentId }
+    let fixedCount = 0;
+    for (let i = 0; i < ordered.length; i += 1) {
+      const it = ordered[i];
+      const later = ordered.slice(i + 1);
+      const lockUsage = new Map();
+      for (const lk of locks) lockUsage.set(lk.sessionId, (lockUsage.get(lk.sessionId) || 0) + 1);
+
+      let picked = null;
+      for (const p of it.prefs) {
+        const s = p.session;
+        // 既有其他报名已在该场占座（含同会员）→ 该偏好对本报名不可用
+        if (this._memberSeatInSession(it.e.memberId, s.sessionId)) continue;
+        // 本批次已固定的同会员同场安排 → 唯一席位约束
+        if (locks.some((lk) => lk.memberId === it.e.memberId && lk.sessionId === s.sessionId)) continue;
+        const baseRemaining = Math.max(0, s.capacity - this._sessionHolders(s).length);
+        if ((lockUsage.get(s.sessionId) || 0) >= baseRemaining) continue;
+
+        const candidateLocks = locks.concat([{
+          memberId: it.e.memberId, sessionId: s.sessionId, enrollmentId: it.e.enrollmentId,
+        }]);
+        const laterMax = this._rebookMaxAssignments(later, candidateLocks);
+        // 该选择必须仍能扩展到全局最大安排数 K
+        if (fixedCount + 1 + laterMax === K) {
+          picked = { sessionId: s.sessionId, rank: p.rank };
+          break; // 偏好序最高的可行选择
+        }
+      }
+      if (picked) {
+        decision.set(it.e.enrollmentId, picked);
+        locks.push({ memberId: it.e.memberId, sessionId: picked.sessionId, enrollmentId: it.e.enrollmentId });
+        fixedCount += 1;
+      } else {
+        decision.set(it.e.enrollmentId, null); // 未分到：继续待补
+      }
+    }
+
+    const batchId = this.nextId('rbk_', 4);
+    const results = validated.map((it) => {
+      const d = decision.get(it.e.enrollmentId);
+      const preferenceIds = it.prefs.map((p) => p.sessionId);
+      if (!d) {
+        return {
+          enrollmentId: it.e.enrollmentId,
+          memberId: it.e.memberId,
+          status: 'UNASSIGNED',
+          sessionId: null,
+          preferenceRank: null,
+          preferences: preferenceIds,
+          reason: it.prefs.length === 0 ? 'NO_PREFERENCE' : 'NO_FEASIBLE_SEAT',
+        };
+      }
+      return {
+        enrollmentId: it.e.enrollmentId,
+        memberId: it.e.memberId,
+        status: 'ASSIGNED',
+        sessionId: d.sessionId,
+        preferenceRank: d.rank,
+        preferences: preferenceIds,
+        reason: null,
+      };
+    });
+    const assignedCount = results.filter((r) => r.status === 'ASSIGNED').length;
+    const batch = {
+      batchId,
+      at: asOf,
+      operator,
+      status: 'APPLIED',
+      total: results.length,
+      assignedCount,
+      unassignedCount: results.length - assignedCount,
+      results,
+      createdAt: this.now(),
+      _seq: ++this.seq,
+    };
+    this.rebookBatches.set(batchId, batch);
+
+    // 一次生效：落账（此前全部为纯计算与校验）
+    for (const it of validated) {
+      const e = it.e;
+      const d = decision.get(e.enrollmentId);
+      e.lastBatchId = batchId;
+      e.lastRebookAt = asOf;
+      if (d) {
+        e.status = ENR_ENROLLED; // 从待补回到有效席位
+        e.sessionId = d.sessionId;
+        e.batchId = batchId;
+        e.rebookings.push({
+          batchId, at: asOf, sessionId: d.sessionId, rank: d.rank,
+          preferences: it.prefs.map((p) => p.sessionId),
+        });
+        e.history.push({ type: 'REBOOKED', at: asOf, batchId, sessionId: d.sessionId, rank: d.rank });
+      } else {
+        e.history.push({ type: 'REBOOK_BATCH_UNASSIGNED', at: asOf, batchId });
+      }
+    }
+    this.log('makeup.rebooked', {
+      batchId, at: asOf, total: batch.total, assigned: assignedCount,
+      unassigned: batch.unassignedCount,
+    });
+
+    const affectedSessionIds = [...new Set(results.map((r) => r.sessionId).filter(Boolean))];
+    return {
+      batchId,
+      replayed: false,
+      at: asOf,
+      operator,
+      summary: { total: batch.total, assigned: assignedCount, unassigned: batch.unassignedCount },
+      items: results.map((r) => ({ ...r, enrollment: this.presentEnrollment(this.enrollments.get(r.enrollmentId)) })),
+      batch: this.presentRebookBatch(batch),
+      sessions: affectedSessionIds.map((id) => this.presentSession(this.sessions.get(id), asOf)),
+      note: '整批先校验后生效；分配按最大安排数、原报名先后与偏好序的字典序最优；未分到的报名保持 PENDING_MAKEUP。',
+    };
+  }
+
+  /**
+   * 计算给定（部分）待补报名在既有锁定安排下的最大可安排数。
+   * @param {Array<{e:object,prefs:Array}>} subset 尚未决策的报名
+   * @param {Array<{memberId:string,sessionId:string}>} locks 已固定安排
+   */
+  _rebookMaxAssignments(subset, locks) {
+    const lockUsage = new Map();
+    const lockedPairs = new Set();
+    for (const lk of locks) {
+      lockUsage.set(lk.sessionId, (lockUsage.get(lk.sessionId) || 0) + 1);
+      lockedPairs.add(`${lk.memberId}::${lk.sessionId}`);
+    }
+    const sessionIds = new Set();
+    for (const it of subset) for (const p of it.prefs) sessionIds.add(p.sessionId);
+    for (const lk of locks) sessionIds.add(lk.sessionId);
+
+    const residual = new Map();
+    for (const sid of sessionIds) {
+      const s = this.sessions.get(sid);
+      const occupied = this._sessionHolders(s).length;
+      const baseRemaining = Math.max(0, s.capacity - occupied);
+      residual.set(sid, Math.max(0, baseRemaining - (lockUsage.get(sid) || 0)));
+    }
+
+    const SRC = '__rebook_src__';
+    const SNK = '__rebook_sink__';
+    const graph = new Map();
+    const ensure = (id) => { if (!graph.has(id)) graph.set(id, []); return id; };
+    const addEdge = (u, v, cap) => {
+      ensure(u); ensure(v);
+      const gu = graph.get(u);
+      const gv = graph.get(v);
+      gu.push({ to: v, cap, rev: gv.length });
+      gv.push({ to: u, cap: 0, rev: gu.length - 1 });
+    };
+    ensure(SRC); ensure(SNK);
+    const pairEdgeAdded = new Set();
+    for (const it of subset) {
+      const enNode = `E::${it.e.enrollmentId}`;
+      addEdge(SRC, enNode, 1);
+      for (const p of it.prefs) {
+        const pairKey = `${it.e.memberId}::${p.sessionId}`;
+        if (lockedPairs.has(pairKey)) continue;
+        // 既有其他报名已占同会员同场席位 → 该边不可用
+        if (this._memberSeatInSession(it.e.memberId, p.sessionId)) continue;
+        const pairNode = `P::${pairKey}`;
+        addEdge(enNode, pairNode, 1);
+        if (!pairEdgeAdded.has(pairKey)) {
+          pairEdgeAdded.add(pairKey);
+          addEdge(pairNode, `S::${p.sessionId}`, 1); // (会员,场次) 唯一
+        }
+      }
+    }
+    for (const sid of sessionIds) {
+      addEdge(`S::${sid}`, SNK, residual.get(sid) || 0);
+    }
+    return maxFlowValue(graph, SRC, SNK);
+  }
+
+  listRebookBatches() {
+    return [...this.rebookBatches.values()]
+      .sort((a, b) => a._seq - b._seq)
+      .map((b) => this.presentRebookBatch(b));
+  }
+
+  getRebookBatch(id) {
+    const b = this.rebookBatches.get(id);
+    if (!b) throw notFound(`补排批次不存在: ${id}`);
+    return this.presentRebookBatch(b);
+  }
+
+  presentRebookBatch(b) {
+    return {
+      batchId: b.batchId,
+      at: b.at,
+      operator: b.operator,
+      status: b.status,
+      summary: { total: b.total, assigned: b.assignedCount, unassigned: b.unassignedCount },
+      items: clone(b.results),
+      createdAt: b.createdAt,
+    };
+  }
+
+  presentSession(s, asOf) {
+    const at = asOf || this.now();
+    const holders = this._sessionHolders(s);
+    const checkedInCount = holders.filter((e) => e.status === ENR_CHECKED_IN).length;
+    const pendingFromHere = [...this.enrollments.values()]
+      .filter((e) => e.originalSessionId === s.sessionId && e.status === ENR_PENDING_MAKEUP);
+    const ref = (x) => x ? {
+      sessionId: x.sessionId,
+      title: x.title,
+      projectId: x.projectId,
+      startAt: x.startAt,
+      startMonth: x.startMonth,
+      capacity: x.capacity,
+      status: x.status,
+    } : null;
+    return {
+      sessionId: s.sessionId,
+      projectId: s.projectId,
+      projectSnapshot: s.projectSnapshot,
+      title: s.title,
+      startAt: s.startAt,
+      startMonth: s.startMonth || utcMonthOf(s.startAt),
+      capacity: s.capacity,
+      location: s.location,
+      sessionNote: s.note,
+      status: s.status,
+      started: Date.parse(at) >= Date.parse(s.startAt),
+      occupiedSeats: holders.length,
+      checkedInCount,
+      remainingSeats: Math.max(0, s.capacity - holders.length),
+      pendingMakeupCount: pendingFromHere.length,
+      createdAt: s.createdAt,
+      createdBy: s.createdBy,
+      cancelledAt: s.cancelledAt,
+      cancelReason: s.cancelReason,
+      cancelledBy: s.cancelledBy,
+      cancelledEnrollmentIds: [...s.cancelledEnrollmentIds],
+      enrollments: holders.map((e) => this.presentEnrollment(e, at)),
+      note: '余位 = 固定容量 - 有效席位（ENROLLED+CHECKED_IN）；停开后原报名转待补且不再占用本场席位。',
+    };
+  }
+
+  presentEnrollment(e) {
+    const orig = this.sessions.get(e.originalSessionId);
+    const cur = e.sessionId ? this.sessions.get(e.sessionId) : null;
+    const ref = (s) => s ? {
+      sessionId: s.sessionId,
+      title: s.title,
+      projectId: s.projectId,
+      startAt: s.startAt,
+      startMonth: s.startMonth || utcMonthOf(s.startAt),
+      capacity: s.capacity,
+      status: s.status,
+    } : null;
+    return {
+      enrollmentId: e.enrollmentId,
+      enrollmentOrder: e.enrollmentOrder,
+      memberId: e.memberId,
+      memberSnapshot: e.memberSnapshot,
+      projectId: e.projectId,
+      projectSnapshot: e.projectSnapshot,
+      subscriptionId: e.subscriptionId,
+      credentialChargeId: e.credentialChargeId,
+      credential: clone(e.credentialSnapshot),
+      entitlementMonth: e.entitlementMonth,
+      originalSessionId: e.originalSessionId,
+      originalSession: ref(orig),
+      sessionId: e.sessionId,
+      currentSession: ref(cur),
+      status: e.status,
+      seatOccupied: e.status === ENR_ENROLLED || e.status === ENR_CHECKED_IN,
+      quotaOccupied: e.status !== ENR_REVOKED,
+      enrolledAt: e.enrolledAt,
+      checkedInAt: e.checkedInAt,
+      checkIn: e.checkIn ? clone(e.checkIn) : null,
+      becamePendingAt: e.becamePendingAt,
+      batchId: e.batchId,
+      lastBatchId: e.lastBatchId,
+      lastRebookAt: e.lastRebookAt || null,
+      revokedAt: e.revokedAt,
+      revokeReason: e.revokeReason,
+      refundId: e.refundId,
+      rebookings: clone(e.rebookings),
+      history: clone(e.history),
+      createdAt: e.createdAt,
+    };
+  }
+
+  /** 退款联动：账款已有任一签到 → 拒绝退款。 */
+  _assertChargeNoCheckedInEnrollment(charge) {
+    const checked = [...this.enrollments.values()].filter(
+      (e) => e.credentialChargeId === charge.chargeId && e.status === ENR_CHECKED_IN,
+    );
+    if (checked.length) {
+      throw conflict('REFUND_BLOCKED_BY_CHECKIN',
+        `账款 ${charge.chargeId} 已支撑 ${checked.length} 次签到（报名 ${checked.map((e) => e.enrollmentId).join('、')}）；该账款已有签到，按规则不能退款`);
+    }
+  }
+
+  /**
+   * 退款成功后的排课联动：撤销该账款支持的全部未签到/待补报名，
+   * 清空当前场次以释放仍占用的席位。调用前必须已通过签到拦截。
+   */
+  _revokeEnrollmentsSupportedByCharge(charge, { refundId, at }) {
+    const revokedEnrollmentIds = [];
+    for (const e of this.enrollments.values()) {
+      if (e.credentialChargeId !== charge.chargeId) continue;
+      if (e.status === ENR_REVOKED) continue;
+      if (e.status === ENR_CHECKED_IN) {
+        throw conflict('REFUND_BLOCKED_BY_CHECKIN', `账款 ${charge.chargeId} 存在已签到报名 ${e.enrollmentId}，不能退款`);
+      }
+      e.status = ENR_REVOKED;
+      e.sessionId = null; // ENROLLED → 释放席位；PENDING_MAKEUP 本就无当前场次
+      e.revokedAt = at;
+      e.revokeReason = 'CHARGE_REFUNDED';
+      e.refundId = refundId;
+      e.history.push({ type: 'ENROLLMENT_REVOKED_BY_REFUND', at, refundId, chargeId: charge.chargeId });
+      revokedEnrollmentIds.push(e.enrollmentId);
+    }
+    return revokedEnrollmentIds;
   }
 
   // -- 展示 ------------------------------------------------------------------
@@ -2625,6 +3433,66 @@ class Platform {
     if (method === 'GET' && (m = path.match(/^\/api\/settlements\/([^/]+)$/))) {
       return { status: 200, body: this.getSettlement(decodeURIComponent(m[1]), qs('asOf')) };
     }
+
+    // -- 排课 / 报名 / 补排 / 签到 查询 ---------------------------------------
+    if (method === 'GET' && path === '/api/sessions') {
+      return {
+        status: 200,
+        body: {
+          items: this.listSessions({
+            projectId: qs('projectId') || undefined,
+            status: qs('status') || undefined,
+            asOf: qs('asOf'),
+          }),
+        },
+      };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/sessions\/([^/]+)$/))) {
+      const session = this.getSession(decodeURIComponent(m[1]));
+      return { status: 200, body: this.presentSession(session, qs('asOf')) };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/sessions\/([^/]+)\/enrollments$/))) {
+      const session = this.getSession(decodeURIComponent(m[1]));
+      return {
+        status: 200,
+        body: {
+          sessionId: session.sessionId,
+          items: this.listEnrollments({ sessionId: session.sessionId }),
+        },
+      };
+    }
+    if (method === 'GET' && path === '/api/enrollments') {
+      return {
+        status: 200,
+        body: {
+          items: this.listEnrollments({
+            memberId: qs('memberId') || undefined,
+            sessionId: qs('sessionId') || undefined,
+            originalSessionId: qs('originalSessionId') || undefined,
+            projectId: qs('projectId') || undefined,
+            status: qs('status') || undefined,
+            chargeId: qs('chargeId') || undefined,
+            entitlementMonth: qs('entitlementMonth') || undefined,
+          }),
+        },
+      };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/enrollments\/([^/]+)$/))) {
+      return { status: 200, body: this.presentEnrollment(this.getEnrollment(decodeURIComponent(m[1]))) };
+    }
+    if (method === 'GET' && (path === '/api/makeups' || path === '/api/makeup')) {
+      return {
+        status: 200,
+        body: { items: this.listEnrollments({ status: ENR_PENDING_MAKEUP }) },
+      };
+    }
+    if (method === 'GET' && path === '/api/rebook-batches') {
+      return { status: 200, body: { items: this.listRebookBatches() } };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/rebook-batches\/([^/]+)$/))) {
+      return { status: 200, body: this.getRebookBatch(decodeURIComponent(m[1])) };
+    }
+
     if (method === 'GET' && path === '/api/events') {
       return { status: 200, body: { items: this.events.slice(-200) } };
     }
@@ -2688,6 +3556,43 @@ class Platform {
       const out = this.cancelSettlement(decodeURIComponent(m[1]), body || {});
       return { status: 200, body: { replayed: out.replayed, ...out.settlement } };
     }
+
+    // -- 排课 / 报名 / 停课补排 / 签到 操作 -----------------------------------
+    if (method === 'POST' && path === '/api/sessions') {
+      return { status: 201, body: this.createSession(body || {}) };
+    }
+    if (method === 'POST' && path === '/api/enrollments') {
+      const sessionId = reqStr(body || {}, 'sessionId');
+      const out = this.enrollSession(sessionId, body || {});
+      return { status: 201, body: out };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/projects\/([^/]+)\/sessions$/))) {
+      const projectId = decodeURIComponent(m[1]);
+      const payload = { ...(body || {}) };
+      if (payload.projectId !== undefined && payload.projectId !== projectId) {
+        throw bad(`请求体 projectId 与路径不一致: ${payload.projectId}`);
+      }
+      payload.projectId = projectId;
+      return { status: 201, body: this.createSession(payload) };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/sessions\/([^/]+)\/cancel$/))) {
+      return { status: 200, body: this.cancelSession(decodeURIComponent(m[1]), body || {}) };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/sessions\/([^/]+)\/(enrollments|enroll)$/))) {
+      const out = this.enrollSession(decodeURIComponent(m[1]), body || {});
+      return { status: 201, body: out };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/sessions\/([^/]+)\/(check-in|checkin|check-ins)$/))) {
+      return { status: 200, body: this.checkInAtSession(decodeURIComponent(m[1]), body || {}) };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/enrollments\/([^/]+)\/(check-in|checkin|check-ins)$/))) {
+      return { status: 200, body: this.checkInEnrollment(decodeURIComponent(m[1]), body || {}) };
+    }
+    if (method === 'POST' && (path === '/api/makeups/rebook' || path === '/api/makeup/rebook' ||
+      path === '/api/makeups' || path === '/api/rebook-batches')) {
+      return { status: 200, body: this.rebookBatch(body || {}) };
+    }
+
     if (method === 'POST' && path === '/api/migrations') {
       const out = this.createMigration(body || {});
       return { status: out.replayed ? 200 : 201, body: { replayed: out.replayed, ...out.migration } };
@@ -2758,6 +3663,28 @@ class Platform {
           body: { cycle: 'monthly', subscriptions: [{ subscriptionId: this.s1.subscriptionId, period: '2026-11' }], idempotencyKey: 'bill-2026-11' },
         },
         query: ['/api/charges', '/api/payment-requests', '/api/invoices', '/api/receipts', '/api/ledger?subjectId=subj_old', '/api/migrations'],
+      },
+      scheduling: {
+        description: '排课/报名/停课补排/签到（详见 README「排课、报名、停课补排与签到」）；完整可复跑演示见 scripts/scheduling-demo.js 与 npm run scheduling-demo',
+        createSession: {
+          method: 'POST',
+          path: '/api/sessions',
+          body: { projectId: 'P-A', startAt: '2026-11-10T10:00:00Z', capacity: 20, asOf: '2026-10-12T00:00:00Z' },
+        },
+        enroll: {
+          method: 'POST',
+          path: '/api/sessions/ses_0001/enrollments',
+          body: { memberId: 'M001', chargeId: this.seededChargeIds.M001, asOf: '2026-10-05T00:00:00Z' },
+        },
+        cancelSession: { method: 'POST', path: '/api/sessions/ses_0001/cancel', body: { reason: '停开', asOf: '2026-10-10T00:00:00Z' } },
+        rebook: {
+          method: 'POST',
+          path: '/api/makeups/rebook',
+          body: { asOf: '2026-10-21T00:00:00Z', items: [{ enrollmentId: 'enr_00001', preferences: ['ses_0002', 'ses_0003'] }] },
+        },
+        checkIn: { method: 'POST', path: '/api/enrollments/enr_00001/check-in', body: { asOf: '2026-11-10T10:00:00Z' } },
+        query: ['GET /api/sessions', 'GET /api/sessions/:id', 'GET /api/enrollments', 'GET /api/enrollments/:id', 'GET /api/makeups', 'GET /api/rebook-batches'],
+        refundLink: 'POST /api/charges/:chargeId/refund 成功后自动撤销该账款支持的全部待补/未签到报名；已有签到返回 409 REFUND_BLOCKED_BY_CHECKIN',
       },
     };
   }
