@@ -1,7 +1,7 @@
 {
   "name": "public-welfare-platform-mock",
   "version": "1.0.0",
-  "description": "公益服务平台内存模拟服务：收费主体迁移、账款/合并结账/退款，以及排课、报名、停课补排、签到",
+  "description": "公益服务平台内存模拟服务：收费主体迁移、账款/合并结账/退款、排课报名补排签到，以及渠道对账与模拟批次划款",
   "private": true,
   "main": "server/app.js",
   "engines": {
@@ -11,6 +11,7 @@
     "start": "node server/index.js",
     "demo": "node scripts/demo.js",
     "scheduling-demo": "node scripts/scheduling-demo.js",
+    "recon-demo": "node scripts/recon-payout-demo.js",
     "test": "node --test",
     "test:all": "node --test tests/*.test.js"
   },

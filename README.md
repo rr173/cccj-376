@@ -3,6 +3,7 @@
 用内存数据模拟公益服务平台的完整流程：
 
 - **收费侧**：机构继受另一结算主体部分有名收费项目的完整流程——续期接受、迁移、账款、模拟支付与退款、回执查询、补助合并结账。
+- **对账划款侧（新增）**：渠道版本化批量对账明细（替换/作废/幂等/唯一流水）与现金回执三态匹配；按归属形成各结算主体账户（入账来源、退款即扣、待抵扣、更正红字冲回）；财务批次划款（整批校验占用、批次号幂等、渠道乱序回报、成功计实付/失败解除）。
 - **排课侧（新增）**：运营为收费项目开设带开始时间与固定容量的场次；会员凭本人已结清且未退款账款（普通付款、补助合并结账均可）按 UTC 自然月资格报名；开课前停开自动转待补；运营批量提交带偏好的补排，按“最大安排数 → 原报名先后 → 偏好序”分配；开课时刻起签到（幂等）；退款联动撤销全部受支持报名并释放席位，已有签到的账款拒绝退款。
 
 - 运行时：Node.js 18+（仅标准库，无第三方依赖）
@@ -16,11 +17,12 @@ npm start                       # 或 node server/index.js，默认 http://0.0.0
 PORT=8080 node server/index.js
 
 npm run demo                    # 收费/迁移/合并结账固定时钟端到端演示
-npm run scheduling-demo         # 排课→报名→停开→批量补排→签到→退款联动演示
+npm run scheduling-demo        # 排课→报名→停开→批量补排→签到→退款联动演示
+npm run recon-demo              # 渠道对账→匹配入账→批次划款→乱序结果→更正冲抵演示（含断言）
 
-npm test                        # node --test：自动发现 tests/ 下全部 *.test.js（58 个用例）
+npm test                        # node --test：自动发现 tests/ 下全部 *.test.js（92 个用例）
 npm run test:all                # 等价：node --test tests/*.test.js
-# 也可单跑：node --test tests/scheduling.test.js（21 个排课补课用例）
+# 也可单跑：node --test tests/recon-payout.test.js（渠道对账与批次划款 34 例）
 ```
 
 > 说明：本机 Node v22 下 `node --test tests/`（把目录作为位置参数）会被当作模块路径而报错；
@@ -184,6 +186,143 @@ POST /api/charges/charge_00002/refund
 - 年度账期：`coverage = { from: 'YYYY-MM', to: 'YYYY-MM' }`，语义为 `[from, to)`（如 `2026-09 ~ 2027-09` 覆盖 12 个月）
 - 迁移从 `effectiveFrom` 月**起**生效，不追溯既往期间
 
+## 渠道对账与模拟批次划款（新增）
+
+财务现在能看到缴费与退款记录，但渠道实际收了多少钱要以**渠道对账明细**为准；对账匹配后，各结算主体名下形成可划款现金，财务再凭批次号把可用现金划给各主体。既有结账、退款、迁移与排课规则全部继续生效，新能力是叠加在同一内存服务上的独立账目层（主体结算账户流水 `accountEntries`，不改动既有 `ledger` 口径）。
+
+### 资金口径与实现位置
+
+| 规则 | 实现 |
+| --- | --- |
+| 渠道批量提交对账明细：每行 `channel/lineNo/version/direction(PAYMENT\|REFUND)/externalRef/amount`（分） | `submitReconBatch`；`POST /api/recon/batches`（别名行字段 `rows/items/details`，批次级 `channel` 可作行缺省） |
+| 同一渠道用行号识别明细（键 `channel::lineNo`）；更高版本可替换，`action:"VOID"`（或 `voided:true`/`status:"VOID"`）作废原行 | 行记录 `history` 保留全部版本，`current` 为最高已接受版本 |
+| 旧版本不能覆盖新版本 → `409 RECON_VERSION_STALE`；同版本同内容重送幂等（`outcome:REPLAY`）；同版本改内容 → `409 RECON_VERSION_CONTENT_CONFLICT` | 计划阶段在工作副本上按数组顺序应用版本规则，任一失败零写入 |
+| 批次一次生效：结构/版本/唯一约束全部校验通过后统一落账 | 先规范化+计划+最终态唯一校验，再提交批次与行版本，最后跑匹配入账 |
+| 同一渠道+方向+外部流水只允许一条**有效（ACTIVE）**行；跨行、批内重复均 `409 RECON_DUPLICATE_EXTERNAL_REF`（带 `details`）；作废后流水释放 | 提交后对全部行最终态建 `refKey → lineKey` 索引 |
+| 批次号 `batchNo` 幂等：同号同内容返回原批（`replayed:true`），换内容 `409 RECON_BATCH_NO_CONFLICT` | `reconBatchByNo` + 规范化签名 |
+| 有效行与系统现金回执按**同渠道+同方向+同流水+同金额**匹配，三态可查询区分：`MATCHED` / `NO_RECEIPT`（缺回执）/ `AMOUNT_MISMATCH`（金额不符，带 `receiptAmount/amountDifference`） | `_cashReceiptIndex`（全部带渠道流水的 PAYMENT/REFUND 回执）、`_matchContent`；`GET /api/recon/lines?matchStatus=` |
+| 明细与回执任一先到均可：对账提交后或支付/结账/退款写入后都会跑 `_reconcileAndPost`，查询入口也惰性重算，后到一侧立即改变匹配与额度 | `payCharge` / `_completeSettlement` / `_receiveLateCash` 钩子 + 账户/行查询惰性结算；匹配为纯函数实时计算 |
+| 机构只取得**已对账收款**中归自己的实际现金：普通收款归原回执主体；合并结账一笔实收按各账单 `selfPayAmount` 分给原收费主体（补助不是渠道现金，不参与） | `_attributionForReceipt`；`RECON_CREDIT` 条目按份额逐主体入账，`source.attribution=CHARGE_RECEIPT_SUBJECT\|SETTLEMENT_BILL_SELF_PAY` |
+| 取消/超时后收到又整笔退回的迟到款匹配可见但归属份额为 0（`allocatable:false, exclusionReason:LATE_CASH_REFUNDED`），不参与划款；其自动退款不扣主体 | 迟到 PAYMENT 回执 `late:true` → 空份额；`_receiveLateCash` 不写 `REFUND_DEBIT` |
+| 系统记录成功的现金退款**当即**扣减原主体余额：普通退款按实退额，合并账单退款只扣该账单自付额（补助回池不扣现金） | `refundCharge` / `refundSettlementBill` 成功路径写 `REFUND_DEBIT`；退款响应带 `accountDebitEntryId` |
+| 渠道退款对账只核实流水（匹配 REFUND 回执的退款流水号，即退款响应 `receipt.externalRef`，形如 `<原流水>-REFUND-<REF-xxxx>`），**不能再扣一次** | 退款行匹配不产生账户条目；`REFUND_DEBIT` 全流程仅退款成功时写一条 |
+| 扣减后余额为负 → 账户显示 `pendingDeductionAmount`（待抵扣额），由后续对账实收入账冲抵 | 账户视图 `pendingDeductionAmount=max(0,-ledgerBalanceAmount)` |
+| 对账更正/作废/改为不匹配时，红字撤回（`RECON_REVERSAL`）此前入账，**即便已经划过款**；撤回后按新内容重新入账 | 每行 `posted.fingerprint` 驱动幂等冲回/重入；冲回条目 `source.reversedCreditEntryIds` 可溯源 |
+| 财务凭批次号一次提交多主体、每主体一行 `{lineNo?,subjectId,amount}`；全部金额都能从各自可划款余额扣留时才整批发出，不部分发出 | `createPayoutBatch`：全量余额校验 → 建 `pob_xxxx` 批次 → 逐行写 `PAYOUT_HOLD`；不足 `409 PAYOUT_INSUFFICIENT_AVAILABLE`（`details.shortages` 列出每个不足主体），批次不落库、零占用 |
+| 同批次号重送同内容返回原批不重复占用；换内容 `409 PAYOUT_BATCH_NO_CONFLICT`；批次内同主体/同行号重复 `400` | `payoutBatchByNo` + 签名 + 唯一性校验 |
+| 两个批次不能重复占用：可划款额=账户带符号余额（已扣在途占用与已划金额），新批校验 `amount <= ledgerBalanceAmount` | 占用即写负条目，余额实时；`GET /api/settlement-accounts/:id` |
+| 渠道按批次明细分别、乱序回报最终结果：`POST /api/payout-batches/:id/results`，每行用 `lineNo` 或 `subjectId` 定位，`result: SUCCESS|FAILED`（兼容中文/别名） | `reportPayoutResults`：先整份校验后原子落账；批次全部终态 → `COMPLETED` |
+| 成功金额计入实付（`paidAmount`，HOLD 条目保留为资金流出）；失败解除占用（写 `PAYOUT_RELEASE`）并按当时余额重算可划款额 | SUCCESS → 行状态 `SUCCESS`；FAILED → `FAILED` + 正条目冲回 |
+| 重复同一结果幂等（失败重报不会二次解除）；已终态行改报异结果 `409 PAYOUT_RESULT_CONFLICT`，整份回报零改动；结果回报不校验余额，余额转负也接收 | 状态机 `HELD→SUCCESS/FAILED`；回报路径不做余额检查 |
+| 对账更正或退款不能撤销已发出的划款；负余额下渠道结果照收 | 冲回只动对账条目；划款批次/行状态与 `paidAmount` 不变 |
+| 财务可查各主体入账及扣减来源、在途、已划、可划款、待抵扣，及每条划款结果 | `GET /api/settlement-accounts`、`GET /api/settlement-accounts/:subjectId`（含 `entries[].source` 与 `payoutLines`）；`GET /api/payout-batches[/:id]` |
+
+#### 账户余额模型（单位：分，整数）
+
+每个结算主体一条追加式账户流水 `accountEntries`，每条带 `kind` 与带符号 `signedAmount`：
+
+| kind | 方向 | 含义 |
+| --- | --- | --- |
+| `RECON_CREDIT` | + | 已匹配收款对账行按归属份额入账（来源含对账行/回执/账单） |
+| `RECON_REVERSAL` | − | 对账更正/作废/失配时红字冲回旧入账 |
+| `REFUND_DEBIT` | − | 财务退款成功当即扣减原主体现金（普通=实退；合并账单=自付） |
+| `PAYOUT_HOLD` | − | 划款批次发出时逐行占用（成功后保留，表示资金已划出） |
+| `PAYOUT_RELEASE` | + | 划款失败时解除该行占用 |
+
+派生指标：
+
+- `ledgerBalanceAmount = Σ signedAmount`（账户当前净额，可为负）
+- `availableAmount = max(0, ledgerBalanceAmount)` —— **可划款额**（新批次扣留上限按原始 `ledgerBalanceAmount` 判定）
+- `pendingDeductionAmount = max(0, -ledgerBalanceAmount)` —— **待抵扣额**，后续 `RECON_CREDIT` 冲抵
+- `inTransitAmount` = 状态 `HELD` 的划款行金额合计（在途）
+- `paidAmount` = `SUCCESS` 行金额合计（已划/实付）；`failedAmount` = `FAILED` 行金额合计
+- 恒等：`ledgerBalanceAmount = creditedAmount - reversalAmount - refundDebitedAmount - inTransitAmount - paidAmount`（失败行的 HOLD 已由 RELEASE 冲平）
+
+### 渠道对账接口示例
+
+提交对账批次（批次一次生效；`batchNo` 可选但建议提供作幂等键）：
+
+```json
+POST /api/recon/batches
+{
+  "batchNo": "RECON-WX-20261202-01",
+  "operator": "mock-channel-bot",
+  "asOf": "2026-12-02T10:00:00Z",
+  "rows": [
+    { "channel": "wechat", "lineNo": "L001", "version": 1, "direction": "PAYMENT",  "externalRef": "wx-0001",                  "amount": 20000 },
+    { "channel": "wechat", "lineNo": "L002", "version": 1, "direction": "REFUND",   "externalRef": "wx-0001-REFUND-REF-0001",   "amount": 20000 },
+    { "channel": "wechat", "lineNo": "L003", "version": 2, "direction": "PAYMENT", "externalRef": "wx-0002",                  "amount": 15000, "action": "VOID" }
+  ]
+}
+```
+
+- `direction` 兼容 `PAYMENT/RECEIPT/收款` 与 `REFUND/退款`；`lineNo` 接受正整数或字符串
+- 重送同一行：版本相同且六要素（含 `action`）一致 → `outcome:"REPLAY"`；版本更高 → `REPLACED/VOIDED/INSERTED`
+- 响应 `reconBatch.rows[].matchStatus` 为该行**当前**匹配态；批次详情 `GET /api/recon/batches/:id`（`id` 可为 `reconBatchId` 或 `batchNo`）
+
+查询对账明细与三态：
+
+```bash
+GET /api/recon/lines                                  # 全部有效/历史行 + summary
+GET /api/recon/lines?matchStatus=NO_RECEIPT           # 缺回执
+GET /api/recon/lines?matchStatus=AMOUNT_MISMATCH      # 金额不符（含 receiptAmount）
+GET /api/recon/lines?channel=wechat&direction=REFUND
+GET /api/recon/lines?externalRef=wx-0001&lineNo=L001
+GET /api/recon/lines/rln_00001                        # 单行详情（含版本历史、归属、已入账条目）
+GET /api/recon/batches                                # 批次列表
+```
+
+### 主体账户与划款接口示例
+
+查账户（`entries[].source` 给出每笔入账/扣减/占用的来源；`payoutLines` 给出关联划款行）：
+
+```bash
+GET /api/settlement-accounts                 # 全部结算主体
+GET /api/settlement-accounts/subj_old       # 单主体：余额/可划款/在途/已划/待抵扣 + 流水
+```
+
+财务提交划款批次（每主体一行；任一不足整批 409，不产生任何占用）：
+
+```json
+POST /api/payout-batches
+{
+  "batchNo": "PAY-20261202-001",
+  "operator": "finance-wang",
+  "asOf": "2026-12-02T11:00:00Z",
+  "lines": [
+    { "lineNo": "P1", "subjectId": "subj_old", "amount": 247000 },
+    { "lineNo": "P2", "subjectId": "subj_new", "amount": 15000 }
+  ]
+}
+```
+
+渠道按行乱序回报最终结果（一份回报可含多行；先校验后原子落账）：
+
+```json
+POST /api/payout-batches/pob_0001/results
+{
+  "asOf": "2026-12-02T14:00:00Z",
+  "results": [
+    { "lineNo": "P2", "result": "SUCCESS", "channelSerial": "BANK-NEW-001" },
+    { "subjectId": "subj_old", "result": "FAILED", "reason": "收款账户名与主体不一致" }
+  ]
+}
+```
+
+查询：`GET /api/payout-batches`（`?batchNo=&status=ISSUED|COMPLETED&subjectId=&lineStatus=HELD|SUCCESS|FAILED`）、`GET /api/payout-batches/:id`（`id` 可为 `payoutBatchId` 或 `batchNo`，含每行状态/渠道流水/原因/占用与解除条目 ID）。
+
+### 模拟渠道与可复跑测试
+
+```bash
+npm run recon-demo     # scripts/recon-payout-demo.js：模拟渠道从回执生成对账单，
+                       # 完整跑通 对账三态→版本更正/作废→账户→划款整批/幂等→乱序结果→负余额→冲抵，
+                       # 脚本内含断言，失败非零退出，可任意复跑
+node --test tests/recon-payout.test.js   # 34 个用例：版本/唯一约束/三态/到达顺序/归属/
+                                         # 退款扣减/冲回/批次原子性/幂等/乱序结果/负余额/HTTP 层/签到共存
+```
+
+> 模拟渠道的退款对账流水号直接取退款响应里的 `receipt.externalRef`（服务端按 `<原渠道流水>-REFUND-<退款号>` 生成的模拟渠道退款流水）；演示脚本的 `mockChannelStatement()` 会自动把 `GET /api/receipts` 的全部现金回执翻译成对账行。
+
 ## 接口一览
 
 ### 查询
@@ -219,7 +358,14 @@ POST /api/charges/charge_00002/refund
 | GET | `/api/makeups` | 全部待补（`PENDING_MAKEUP`）报名 |
 | GET | `/api/rebook-batches`、`/api/rebook-batches/:id` | 补排批次列表与单批结果 |
 | GET | `/api/migrations`、`/api/migrations/:id` | 迁移详情 |
-| GET | `/api/events` | 事件日志（最近 200 条，含 `session.*`/`enrollment.*`/`makeup.*`） |
+| GET | `/api/recon/batches`、`/api/recon/batches/:id` | 渠道对账批次列表与单批（含每行当前匹配态） |
+| GET | `/api/recon/lines?channel=&direction=&matchStatus=&status=&externalRef=&lineNo=` | 对账明细行（版本/匹配三态/归属/入账）与汇总 |
+| GET | `/api/recon/lines/:reconLineId` | 单条对账行（版本历史、匹配回执、已入账条目） |
+| GET | `/api/settlement-accounts` | 全部结算主体账户（入账/扣减来源、在途、已划、可划款、待抵扣） |
+| GET | `/api/settlement-accounts/:subjectId` | 单主体账户明细（`entries` 流水来源 + `payoutLines`） |
+| GET | `/api/payout-batches?batchNo=&status=&subjectId=&lineStatus=` | 划款批次列表 |
+| GET | `/api/payout-batches/:id` | 划款批次详情（每行结果/渠道流水/原因/占用条目） |
+| GET | `/api/events` | 事件日志（最近 200 条，含 `session.*`/`enrollment.*`/`makeup.*`/`recon.*`/`payout.*`） |
 
 ### 操作
 
@@ -245,6 +391,9 @@ POST /api/charges/charge_00002/refund
 | POST | `/api/sessions/:id/check-in` | 场次维度签到（`enrollmentId` 或 `memberId`） |
 | POST | `/api/enrollments/:id/check-in` | 报名维度签到（重复确认幂等） |
 | POST | `/api/makeups/rebook` | 批次补排（整批校验、字典序最优分配，一次生效）；别名 `POST /api/rebook-batches` |
+| POST | `/api/recon/batches` | 渠道批量提交对账明细（版本替换/作废、同版本幂等/冲突、唯一流水约束、整批生效并驱动入账/冲回） |
+| POST | `/api/payout-batches` | 财务凭批次号提交多主体划款（每主体一行；全量余额校验后整批发出并占用；同号重放幂等） |
+| POST | `/api/payout-batches/:id/results` | 渠道按明细行乱序回报结果（`SUCCESS` 计实付 / `FAILED` 解除占用；重报幂等、异结果冲突） |
 
 ## 请求示例
 
@@ -371,6 +520,15 @@ POST /api/settlements/stl_00001/pay
 - 补排批次：`REBOOK_ENROLLMENT_NOT_PENDING`（含已分配/已签到/已撤销报名）、`REBOOK_SESSION_PROJECT_MISMATCH`、`REBOOK_SESSION_NOT_OPEN`、`REBOOK_SESSION_STARTED`；场次/报名不存在为 `404 NOT_FOUND`；批次结构、重复报名/偏好为 `400 INVALID_REQUEST`。任一校验失败整批拒绝、零改动
 - 退款联动：`REFUND_BLOCKED_BY_CHECKIN`（该账款已有一次签到，任何退款入口拒绝；退款失败不释放报名）
 
+渠道对账 / 划款相关冲突码（均为 `409`，除标注 `400/404` 外；部分错误带 `details` 明细）：
+
+- 对账版本：`RECON_VERSION_STALE`（旧版本覆盖新版本）、`RECON_VERSION_CONTENT_CONFLICT`（同版本改内容）、`RECON_BATCH_NO_CONFLICT`（批次号换内容）
+- 对账唯一性：`RECON_DUPLICATE_EXTERNAL_REF`（同渠道+方向+外部流水存在多条有效行，`details` 给出新旧行键）
+- 对账结构：行缺字段/坏 `direction`/坏 `version|amount`/空批次为 `400 INVALID_REQUEST`
+- 划款批次：`PAYOUT_INSUFFICIENT_AVAILABLE`（任一主体可划款余额不足，整批拒绝零占用，`details.shortages` 逐主体列出 `requestedAmount/ledgerBalanceAmount/pendingDeductionAmount`）、`PAYOUT_BATCH_NO_CONFLICT`（批次号换内容）；批次内同主体/同行号重复、金额非法为 `400`；主体不存在为 `404`
+- 划款结果：`PAYOUT_RESULT_CONFLICT`（已终态行回报不同结果，整份回报零改动）；明细行定位不到为 `404`（`PAYOUT_LINE_NOT_FOUND` 语义，HTTP 体为 `NOT_FOUND`）；坏结果值/空回报/同回报重复行为 `400`
+- 匹配三态不是错误：`MATCHED` / `NO_RECEIPT` / `AMOUNT_MISMATCH` 是对账行的正常查询状态（`GET /api/recon/lines?matchStatus=` 过滤）
+
 ## 种子数据
 
 | 主体 | 说明 |
@@ -396,24 +554,29 @@ POST /api/settlements/stl_00001/pay
 ## 目录
 
 ```
-package.json                       npm 脚本（start/demo/scheduling-demo/test）
+package.json                       npm 脚本（start/demo/scheduling-demo/recon-demo/test）
 server/app.js                      领域逻辑 + 路由（Platform.handle 可直接在测试中调用）
 server/index.js                    HTTP 启动入口
 scripts/demo.js                    收费/迁移/合并结账固定时钟端到端演示
 scripts/scheduling-demo.js         排课/报名/停开/批量补排/签到/退款联动演示（断言失败即非零退出）
-tests/platform.test.js             迁移、续期、退款、并发等测试（37 例）
-tests/edge.test.js                 边界与 HTTP 层测试
-tests/settlement.test.js           补助合并结账测试
+scripts/recon-payout-demo.js       渠道对账/版本更正/匹配三态/批次划款/乱序结果/冲抵演示（模拟渠道，含断言）
+tests/platform.test.js             迁移、续期、退款、并发等测试（14 例）
+tests/edge.test.js                 边界与 HTTP 层测试（10 例）
+tests/settlement.test.js           补助合并结账测试（13 例）
 tests/scheduling.test.js           排课/资格/停开/补排算法/签到/退款联动/HTTP/别名（21 例）
+tests/recon-payout.test.js         渠道对账版本/唯一约束/三态/归属/冲回 + 批次划款/幂等/乱序结果/负余额/HTTP（34 例）
 ```
 
 ### 复跑方式
 
 ```bash
-npm test                 # 自动发现 tests/*.test.js，当前共 58 个用例全部通过
-node --test tests/scheduling.test.js   # 只跑排课补课套件
-npm run scheduling-demo  # 打印完整业务故事并执行关键断言
+npm test                 # 自动发现 tests/*.test.js，当前共 92 个用例全部通过（58 既有 + 34 对账划款）
+node --test tests/recon-payout.test.js   # 只跑渠道对账与批次划款套件（34 例）
+npm run recon-demo       # 打印完整对账划款业务故事并执行关键断言（模拟渠道，固定时钟）
+npm run scheduling-demo  # 打印排课补课业务故事并执行关键断言
 ```
 
 测试与演示均使用可注入的模拟时钟（`new Platform({ clock })` 或请求体 `asOf/paidAt`），
 不依赖网络与真实时间，可任意重复运行；每次新建 `Platform` 即回到种子状态。
+对账演示中的「模拟渠道」由脚本内 `mockChannelStatement()` 扮演：它读取服务端现金回执生成渠道对账单，
+退款行流水直接取自退款响应的 `receipt.externalRef`。

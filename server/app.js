@@ -55,6 +55,20 @@ const ENR_CHECKED_IN = 'CHECKED_IN';         // 已签到（月度资格视为�
 const ENR_PENDING_MAKEUP = 'PENDING_MAKEUP'; // 原场次停开，转为待补
 const ENR_REVOKED = 'REVOKED';               // 凭据账款退款，报名被撤销
 
+// 渠道对账方向 / 行状态 / 匹配状态
+const RECON_PAYMENT = 'PAYMENT'; // 收款方向
+const RECON_REFUND = 'REFUND';  // 退款方向
+const RECON_ROW_ACTIVE = 'ACTIVE';
+const RECON_ROW_VOID = 'VOID';
+const MATCH_MATCHED = 'MATCHED';
+const MATCH_NO_RECEIPT = 'NO_RECEIPT';
+const MATCH_AMOUNT_MISMATCH = 'AMOUNT_MISMATCH';
+
+// 划款明细行状态
+const PAYOUT_HELD = 'HELD';       // 批次已发出、占用中、等待渠道最终结果（在途）
+const PAYOUT_SUCCESS = 'SUCCESS';  // 渠道回报成功 → 计入已划/实付
+const PAYOUT_FAILED = 'FAILED';    // 渠道回报失败 → 解除占用
+
 // UTC 自然月（YYYY-MM）：按 ISO 时间换算到 UTC 后取年月
 function utcMonthOf(iso) {
   return new Date(iso).toISOString().slice(0, 7);
@@ -112,16 +126,17 @@ function maxFlowValue(graph, source, sink) {
 }
 
 class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, details = null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
-const bad = (message) => new ApiError(400, 'INVALID_REQUEST', message);
-const notFound = (message) => new ApiError(404, 'NOT_FOUND', message);
-const conflict = (code, message) => new ApiError(409, code, message);
+const bad = (message, details = null) => new ApiError(400, 'INVALID_REQUEST', message, details);
+const notFound = (message, details = null) => new ApiError(404, 'NOT_FOUND', message, details);
+const conflict = (code, message, details = null) => new ApiError(409, code, message, details);
 
 const isNonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
 
@@ -187,6 +202,14 @@ class Platform {
     this.enrollments = new Map(); // enrollmentId -> enrollment
     this.rebookBatches = new Map(); // batchId -> batch result
     this.enrollmentOrderSeq = 0; // 原报名先后（全局单调，含跨批次）
+
+    // 渠道对账 + 模拟批次划款
+    this.reconBatches = new Map(); // reconBatchId -> 对账批次
+    this.reconBatchByNo = new Map(); // batchNo -> reconBatch
+    this.reconLines = new Map(); // `${channel}::${lineNo}` -> 对账明细行（含版本历史）
+    this.accountEntries = []; // 主体结算账户流水（追加式，带符号金额）
+    this.payoutBatches = new Map(); // payoutBatchId -> 划款批次
+    this.payoutBatchByNo = new Map(); // batchNo -> payoutBatch
 
     this._seed();
   }
@@ -1198,6 +1221,8 @@ class Platform {
       settlementId: st.settlementId, settlementNo: st.settlementNo,
       paymentId, externalRef, channel, selfPayTotal: st.selfPayTotal, paidAt,
     });
+    // 合并结账的一笔现金回执按各账单自付额归属；对账行若已先到，此刻立即匹配入账
+    this._reconcileAndPost(paidAt);
     return this.presentSettlement(st, this.now());
   }
 
@@ -1287,6 +1312,8 @@ class Platform {
     this.log('settlement.lateCashRefunded', {
       settlementId: st.settlementId, externalRef, amount: lateAmount, receiptId,
     });
+    // 迟到扣款整笔退回：匹配可见但归属份额为 0，不进入任何主体的可划款额度
+    this._reconcileAndPost(asOf);
     return this.presentSettlement(st, this.now());
   }
 
@@ -1400,6 +1427,28 @@ class Platform {
       note: '只影响本账单：补助回原池，自付沿原渠道/现金流水退回；重试返回同一结果。',
     };
     this.refunds.set(refundId, refund);
+
+    // 现金退款当即扣减原主体结算账户（只扣自付现金部分；补助回池不经过主体现金）。
+    // 渠道退款对账行之后只核实流水，不会再扣第二次。
+    const billDebitEntry = this._postRefundDebit({
+      subjectId: bill.subjectId,
+      amount: bill.selfPayAmount,
+      at: requestedAt,
+      source: {
+        type: 'REFUND',
+        refundId,
+        chargeId,
+        settlementId: st.settlementId,
+        settlementNo: st.settlementNo,
+        billId: bill.billId,
+        paymentId: bill.paymentId,
+        channel: st.cashChannel,
+        refundExternalRef: refundReceipt.externalRef,
+        originalExternalRef: bill.cashExternalRef,
+        mode: 'SETTLEMENT_BILL_FULL',
+      },
+    });
+    refund.accountDebitEntryId = billDebitEntry ? billDebitEntry.entryId : null;
 
     // 补助池回补
     if (bill.subsidyPoolId && bill.subsidyAmount > 0) {
@@ -2149,6 +2198,8 @@ class Platform {
     this.log('payment.received', {
       paymentId, chargeId, subjectId, amount, channel, externalRef,
     });
+    // 回执后到（对账明细可能先到）：立即按既有对账行完成匹配并入账
+    this._reconcileAndPost(asOf);
     return { replayed: false, payment: clone(payment), charge: this.presentCharge(charge) };
   }
 
@@ -2229,6 +2280,25 @@ class Platform {
     };
     this.refunds.set(refundId, refund);
     this.receipts.set(receiptId, refundReceipt);
+
+    // 成功的现金退款当即扣减原收款主体余额（部分退款按实退金额）；
+    // 后续渠道退款对账只核实该流水，不再重复扣减。
+    const refundDebitEntry = this._postRefundDebit({
+      subjectId,
+      amount,
+      at: requestedAt,
+      source: {
+        type: 'REFUND',
+        refundId,
+        chargeId,
+        paymentId: payment.paymentId,
+        channel: refundReceipt.channel,
+        refundExternalRef: refundReceipt.externalRef,
+        originalExternalRef: originalReceipt.externalRef,
+        mode: 'CHARGE_REFUND',
+      },
+    });
+    refund.accountDebitEntryId = refundDebitEntry ? refundDebitEntry.entryId : null;
 
     charge.refundId = refundId;
     charge.refundedAmount = amount;
@@ -3194,6 +3264,1010 @@ class Platform {
     };
   }
 
+  // -- 渠道对账 + 模拟批次划款 -----------------------------------------------
+  //
+  // 资金口径（测试见 tests/recon-payout.test.js，演示见 scripts/recon-payout-demo.js）：
+  //  1. 渠道按 (channel, lineNo) 提交带版本的对账明细：高版本替换/作废原行，
+  //     旧版本不得覆盖新版本；同版本同内容可重送（幂等），同版本改内容冲突；
+  //     批次先全量校验再一次生效；生效后 (channel,direction,externalRef) 至多一条有效行。
+  //  2. 有效对账行与系统现金回执按「同渠道 + 同方向 + 同流水 + 同金额」匹配，
+  //     MATCHED / NO_RECEIPT（缺回执）/ AMOUNT_MISMATCH（金额不符）三态可查询区分；
+  //     明细与回执任一先到均可，后到一侧立即驱动匹配与主体额度更新。
+  //  3. 只有 MATCHED 的收款行向主体结算账户入账，归属：
+  //       - 普通收款 → 原回执的收款主体；
+  //       - 合并结账的一笔实收 → 按各账单 selfPayAmount（自付额）分给原收费主体，
+  //         补助部分不是渠道现金，不参与；
+  //       - 取消/超时后收到又整笔退回的迟到款 → 归属份额 0，不参与划款。
+  //  4. 成功现金退款在退款发生时立即扣减原主体（普通退款=实退额；合并账单=自付额）；
+  //     渠道退款对账只核实流水，不能再扣一次。扣减后余额为负即显示待抵扣额，
+  //     由后续对账实收入账冲抵。
+  //  5. 对账行被更高版本更正/作废、或变为不匹配时，红字撤回（RECON_REVERSAL）
+  //     相应入账，即便该主体已经划过款；已发出的划款不因此撤销。
+  //  6. 划款批次凭 batchNo 一次提交多个主体、每主体一行；全部行金额都能从各自
+  //     可划款余额扣留时才整批发出并逐行占用，不部分发出、不重复占用；
+  //     同 batchNo 同内容重放返回原批，换内容 409 冲突。
+  //  7. 渠道按批次明细行分别、乱序回报最终结果：SUCCESS 计入实付（占用转为已划），
+  //     FAILED 解除占用并按当时余额重算可划款额；同结果重报幂等，异结果冲突；
+  //     结果回报不做余额校验，余额转负也不得拒收结果。
+
+  _reconLineKey(channel, lineNo) {
+    return `${channel}::${lineNo}`;
+  }
+
+  _normalizeReconDirection(v) {
+    if (v === undefined || v === null) throw bad('对账行缺少 direction（PAYMENT 收款 / REFUND 退款）');
+    const s = String(v).trim().toUpperCase();
+    if (['PAYMENT', 'PAY', 'RECEIPT', 'RECEIVE', 'RECEIVED', 'COLLECTION', 'IN', 'CREDIT', '收款', '收'].includes(s)) {
+      return RECON_PAYMENT;
+    }
+    if (['REFUND', 'REFUNDED', 'RETURN', 'OUT', 'DEBIT', '退款', '退'].includes(s)) {
+      return RECON_REFUND;
+    }
+    throw bad(`对账行 direction 只能是 PAYMENT（收款）或 REFUND（退款），收到: ${v}`);
+  }
+
+  _normalizeReconAction(raw) {
+    const a = raw.action !== undefined && raw.action !== null ? String(raw.action).trim().toUpperCase() : 'UPSERT';
+    if (['VOID', 'VOIDED', 'DELETE', 'DELETED', 'CANCEL', 'CANCELLED', 'INVALIDATE', '作废'].includes(a)) {
+      return RECON_ROW_VOID;
+    }
+    if (['UPSERT', 'UPDATE', 'REPLACE', 'REPLACED', 'INSERT', 'ACTIVE', '正常', '替换'].includes(a)) {
+      return RECON_ROW_ACTIVE;
+    }
+    throw bad(`对账行 action 只能是 UPSERT（默认）或 VOID（作废），收到: ${raw.action}`);
+  }
+
+  /** 规范化一行对账明细；结构错误直接 400（批次尚未写入任何状态）。 */
+  _normalizeReconRow(raw, defaultChannel, index) {
+    if (!raw || typeof raw !== 'object') throw bad(`对账 rows[${index}] 必须是对象`);
+    const channel = optStr(raw, 'channel') || defaultChannel;
+    if (!isNonEmptyString(channel)) throw bad(`对账 rows[${index}] 缺少 channel（行内或批次级 channel）`);
+    let lineNo = raw.lineNo ?? raw.line ?? raw.rowNo;
+    if (typeof lineNo === 'number') {
+      if (!Number.isSafeInteger(lineNo) || lineNo < 1) {
+        throw bad(`对账 rows[${index}].lineNo 必须是正整数或非空字符串`);
+      }
+      lineNo = String(lineNo);
+    } else if (isNonEmptyString(lineNo)) {
+      lineNo = lineNo.trim();
+    } else {
+      throw bad(`对账 rows[${index}] 缺少 lineNo（行号）`);
+    }
+    const version = reqInt(raw, 'version', { min: 1 });
+    const direction = this._normalizeReconDirection(raw.direction);
+    const externalRef = reqStr(raw, 'externalRef');
+    const amount = reqInt(raw, 'amount', { min: 0 });
+    let action = this._normalizeReconAction(raw);
+    if (raw.voided === true || raw.void === true || raw.status === 'VOID') action = RECON_ROW_VOID;
+    return {
+      channel,
+      lineNo,
+      key: this._reconLineKey(channel, lineNo),
+      version,
+      direction,
+      externalRef,
+      amount,
+      action,
+    };
+  }
+
+  _reconRowSig(r) {
+    return JSON.stringify([r.channel, r.lineNo, r.version, r.direction, r.externalRef, r.amount, r.action]);
+  }
+
+  _reconRowView(r) {
+    return {
+      channel: r.channel,
+      lineNo: r.lineNo,
+      version: r.version,
+      direction: r.direction,
+      externalRef: r.externalRef,
+      amount: r.amount,
+      action: r.action,
+    };
+  }
+
+  _reconContentEqual(row, cur) {
+    return row.direction === cur.direction &&
+      row.externalRef === cur.externalRef &&
+      row.amount === cur.amount &&
+      row.action === cur.action;
+  }
+
+  /**
+   * 渠道批量提交对账明细。整批先在工作副本上完成版本规则与唯一约束校验，
+   * 全部通过后才统一落账并触发匹配/入账；任一失败抛错且零写入。
+   */
+  submitReconBatch(body = {}) {
+    const asOf = this.at(body.asOf);
+    const batchNo = optStr(body, 'batchNo') || optStr(body, 'idempotencyKey') || null;
+    const operator = optStr(body, 'operator') || 'channel-bot';
+    const defaultChannel = optStr(body, 'channel');
+    const rawRows = body.rows ?? body.items ?? body.details ?? body.entries;
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      throw bad('对账批次必须包含非空数组 rows；每行给出 channel、lineNo、version、direction、externalRef、amount');
+    }
+    const rows = rawRows.map((raw, i) => this._normalizeReconRow(raw, defaultChannel, i));
+    const sig = JSON.stringify(rows.map((r) => this._reconRowSig(r)));
+
+    // 批次号幂等：同号同内容重放原批；换内容冲突
+    if (batchNo) {
+      const existingBatch = this.reconBatchByNo.get(batchNo);
+      if (existingBatch) {
+        if (existingBatch.sig !== sig) {
+          throw conflict('RECON_BATCH_NO_CONFLICT', `对账批次号 ${batchNo} 已提交过不同内容，不能覆盖`, { batchNo });
+        }
+        return { replayed: true, reconBatch: this.presentReconBatch(existingBatch) };
+      }
+    }
+
+    // 计划阶段：同一 (channel,lineNo) 在批次内按数组顺序依次应用版本规则
+    const working = new Map(); // key -> { line, eff }
+    const plans = [];
+    for (const row of rows) {
+      const key = row.key;
+      let w = working.get(key);
+      if (!w) {
+        const line = this.reconLines.get(key) || null;
+        w = { line, eff: line ? { ...line.current } : null };
+        working.set(key, w);
+      }
+      const cur = w.eff;
+      if (cur) {
+        if (row.version < cur.version) {
+          throw conflict('RECON_VERSION_STALE',
+            `对账行 ${key} 提交版本 ${row.version} 旧于当前有效版本 ${cur.version}：旧版本不能覆盖新版本`,
+            { channel: row.channel, lineNo: row.lineNo, submittedVersion: row.version, currentVersion: cur.version });
+        }
+        if (row.version === cur.version) {
+          if (this._reconContentEqual(row, cur)) {
+            plans.push({ row, outcome: 'REPLAY' });
+            continue;
+          }
+          throw conflict('RECON_VERSION_CONTENT_CONFLICT',
+            `对账行 ${key} 的版本 ${row.version} 已存在且内容不同：同版本同内容可重送，修改内容必须使用更高版本`,
+            { channel: row.channel, lineNo: row.lineNo, version: row.version });
+        }
+        plans.push({
+          row,
+          outcome: row.action === RECON_ROW_VOID ? 'VOIDED' : 'REPLACED',
+          eff: this._buildReconEff(row, asOf),
+        });
+        w.eff = plans[plans.length - 1].eff;
+      } else {
+        plans.push({
+          row,
+          outcome: row.action === RECON_ROW_VOID ? 'VOID_INSERTED' : 'INSERTED',
+          eff: this._buildReconEff(row, asOf),
+        });
+        w.eff = plans[plans.length - 1].eff;
+      }
+    }
+
+    // 生效后唯一约束：同一渠道+方向+外部流水只允许一条 ACTIVE 有效行
+    const finalEff = new Map();
+    for (const [key, line] of this.reconLines) finalEff.set(key, line.current);
+    for (const [key, w] of working) if (w.eff) finalEff.set(key, w.eff);
+    const refOwners = new Map();
+    for (const [key, eff] of finalEff) {
+      if (!eff || eff.status !== RECON_ROW_ACTIVE) continue;
+      const refKey = `${eff.channel}::${eff.direction}::${eff.externalRef}`;
+      const owner = refOwners.get(refKey);
+      if (owner && owner !== key) {
+        throw conflict('RECON_DUPLICATE_EXTERNAL_REF',
+          `渠道 ${eff.channel} ${eff.direction} 流水 ${eff.externalRef} 已有有效行 ${owner}；同一渠道和方向的同一外部流水只允许一条有效行`,
+          {
+            channel: eff.channel, direction: eff.direction, externalRef: eff.externalRef,
+            existingLineKey: owner, duplicateLineKey: key,
+          });
+      }
+      refOwners.set(refKey, key);
+    }
+
+    // 提交：落批次、落行版本历史
+    const reconBatchId = this.nextId('rcb_', 4);
+    const batchRows = [];
+    for (const plan of plans) {
+      batchRows.push({ ...this._reconRowView(plan.row), outcome: plan.outcome });
+      if (plan.outcome === 'REPLAY') continue;
+      const key = plan.row.key;
+      let line = this.reconLines.get(key);
+      if (!line) {
+        line = {
+          reconLineId: this.nextId('rln_', 5),
+          key,
+          channel: plan.row.channel,
+          lineNo: plan.row.lineNo,
+          current: null,
+          history: [],
+          posted: null,
+          _seq: ++this.seq,
+        };
+        this.reconLines.set(key, line);
+      }
+      const eff = plan.eff;
+      eff.batchId = reconBatchId;
+      line.history.push({ ...eff, recordedAt: asOf });
+      line.current = eff;
+    }
+    const batch = {
+      reconBatchId,
+      batchNo,
+      operator,
+      channel: defaultChannel || null,
+      status: 'ACCEPTED',
+      submittedAt: asOf,
+      receivedAt: this.now(),
+      rowCount: rows.length,
+      rows: batchRows,
+      sig,
+      _seq: ++this.seq,
+    };
+    this.reconBatches.set(reconBatchId, batch);
+    if (batchNo) this.reconBatchByNo.set(batchNo, batch);
+    this.log('recon.batchSubmitted', {
+      reconBatchId, batchNo, rowCount: rows.length,
+      outcomes: batchRows.map((r) => `${r.lineNo}:${r.outcome}`),
+    });
+    // 批次一次生效后立即重算匹配与主体入账（更正/作废会红字冲回）
+    this._reconcileAndPost(asOf);
+    return { replayed: false, reconBatch: this.presentReconBatch(batch) };
+  }
+
+  _buildReconEff(row, asOf) {
+    return {
+      channel: row.channel,
+      lineNo: row.lineNo,
+      key: row.key,
+      version: row.version,
+      direction: row.direction,
+      externalRef: row.externalRef,
+      amount: row.amount,
+      action: row.action,
+      status: row.action === RECON_ROW_VOID ? RECON_ROW_VOID : RECON_ROW_ACTIVE,
+      updatedAt: asOf,
+      batchId: null,
+    };
+  }
+
+  /**
+   * 现金回执索引：所有带渠道与外部流水的回执（PAYMENT/REFUND）。
+   * 同一流水在既有支付/结账中已由 externalRefIndex 保证唯一。
+   */
+  _cashReceiptIndex() {
+    const idx = new Map();
+    for (const r of this.receipts.values()) {
+      if (!r.channel || !r.externalRef) continue;
+      const key = `${r.channel}::${r.kind}::${r.externalRef}`;
+      if (!idx.has(key)) idx.set(key, r);
+    }
+    return idx;
+  }
+
+  _matchContent(content, index) {
+    const idx = index || this._cashReceiptIndex();
+    const receipt = idx.get(`${content.channel}::${content.direction}::${content.externalRef}`) || null;
+    if (!receipt) {
+      return { matchStatus: MATCH_NO_RECEIPT, receipt: null, receiptAmount: null, amountDifference: null };
+    }
+    if (receipt.amount !== content.amount) {
+      return {
+        matchStatus: MATCH_AMOUNT_MISMATCH,
+        receipt: this._receiptMatchSummary(receipt),
+        receiptAmount: receipt.amount,
+        amountDifference: content.amount - receipt.amount,
+      };
+    }
+    return {
+      matchStatus: MATCH_MATCHED,
+      receipt: this._receiptMatchSummary(receipt),
+      receiptAmount: receipt.amount,
+      amountDifference: 0,
+    };
+  }
+
+  _matchReconRow(eff, index) {
+    return this._matchContent(eff, index);
+  }
+
+  _receiptMatchSummary(r) {
+    return {
+      receiptId: r.receiptId,
+      kind: r.kind,
+      scope: r.scope || null,
+      channel: r.channel,
+      externalRef: r.externalRef,
+      amount: r.amount,
+      issuedAt: r.issuedAt || r.paidAt || null,
+      subjectId: r.subjectId || null,
+      subjectIds: r.subjectIds || null,
+      chargeId: r.chargeId || null,
+      settlementId: r.settlementId || null,
+      late: r.late === true,
+      autoRefunded: r.autoRefunded === true,
+    };
+  }
+
+  /**
+   * 一笔已匹配收款回执对各结算主体的现金归属份额（合计 = 回执金额）：
+   *  - 迟到后整笔退回的款 → 空份额（不参与划款）；
+   *  - 合并结账现金回执 → 按各账单自付额 selfPayAmount 归原收费主体
+   *    （补助额不是渠道现金，天然不出现）；
+   *  - 普通单笔收款 → 回执上的原收款主体。
+   */
+  _attributionForReceipt(receipt) {
+    if (!receipt || receipt.kind !== 'PAYMENT') return [];
+    if (receipt.late === true) return [];
+    if (receipt.scope === 'SETTLEMENT' && receipt.settlementId) {
+      const st = this.settlements.get(receipt.settlementId);
+      if (st) {
+        return st.bills
+          .filter((b) => b.selfPayAmount > 0)
+          .map((b) => ({
+            subjectId: b.subjectId,
+            amount: b.selfPayAmount,
+            attribution: 'SETTLEMENT_BILL_SELF_PAY',
+            chargeId: b.chargeId,
+            billId: b.billId,
+            settlementId: st.settlementId,
+          }));
+      }
+    }
+    if (receipt.chargeId) {
+      return [{
+        subjectId: receipt.subjectId,
+        amount: receipt.amount,
+        attribution: 'CHARGE_RECEIPT_SUBJECT',
+        chargeId: receipt.chargeId,
+        billId: null,
+        settlementId: null,
+      }];
+    }
+    if (receipt.subjectId) {
+      return [{ subjectId: receipt.subjectId, amount: receipt.amount, attribution: 'RECEIPT_SUBJECT' }];
+    }
+    return [];
+  }
+
+  _addAccountEntry({ kind, subjectId, signedAmount, at, source }) {
+    const entry = {
+      entryId: this.nextId('ae_', 5),
+      kind,
+      subjectId,
+      signedAmount,
+      amount: Math.abs(signedAmount),
+      direction: signedAmount >= 0 ? 'IN' : 'OUT',
+      at: at || this.now(),
+      source: clone(source || {}),
+      createdAt: this.now(),
+    };
+    this.accountEntries.push(entry);
+    return entry;
+  }
+
+  /** 成功现金退款当即扣减原主体；金额为 0（如全额补助账单）时不产生条目。 */
+  _postRefundDebit({ subjectId, amount, at, source }) {
+    if (!Number.isSafeInteger(amount) || amount <= 0) return null;
+    return this._addAccountEntry({
+      kind: 'REFUND_DEBIT',
+      subjectId,
+      signedAmount: -amount,
+      at,
+      source,
+    });
+  }
+
+  /**
+   * 对账匹配 → 主体入账/冲回的唯一结算通道。幂等：
+   * 每条对账行按「当前有效内容 + 匹配回执 + 归属份额」指纹维护 posted；
+   * 指纹变化（高版本更正/作废/匹配状态变化）先红字冲回旧份额，再入新份额。
+   * 任何查询/写入入口都可安全重复调用。
+   */
+  _reconcileAndPost(atIso) {
+    const at = atIso || this.now();
+    const index = this._cashReceiptIndex();
+    for (const line of this.reconLines.values()) {
+      const eff = line.current;
+      if (!eff) continue;
+      const match = this._matchReconRow(eff, index);
+      let desired = null;
+      if (eff.status === RECON_ROW_ACTIVE &&
+        eff.direction === RECON_PAYMENT &&
+        match.matchStatus === MATCH_MATCHED) {
+        const receipt = index.get(`${eff.channel}::${RECON_PAYMENT}::${eff.externalRef}`) || null;
+        const shares = this._attributionForReceipt(receipt);
+        if (shares.length > 0) {
+          const fingerprint = JSON.stringify({
+            v: eff.version,
+            d: eff.direction,
+            ref: eff.externalRef,
+            amt: eff.amount,
+            rid: receipt.receiptId,
+            shares: shares.map((s) => [s.subjectId, s.amount]).sort(),
+          });
+          desired = { fingerprint, shares, receiptId: receipt.receiptId };
+        }
+      }
+
+      const prev = line.posted || null;
+      if (prev && (!desired || prev.fingerprint !== desired.fingerprint)) {
+        const reversalEntryIds = [];
+        const reason = eff.status === RECON_ROW_VOID
+          ? 'RECON_ROW_VOIDED'
+          : (match.matchStatus === MATCH_NO_RECEIPT ? 'RECEIPT_MISSING'
+            : match.matchStatus === MATCH_AMOUNT_MISMATCH ? 'AMOUNT_MISMATCH'
+              : 'RECON_VERSION_CORRECTED');
+        for (const share of prev.shares) {
+          const e = this._addAccountEntry({
+            kind: 'RECON_REVERSAL',
+            subjectId: share.subjectId,
+            signedAmount: -share.amount,
+            at,
+            source: {
+              type: 'RECON_CREDIT_REVERSAL',
+              reconLineId: line.reconLineId,
+              channel: eff.channel,
+              lineNo: eff.lineNo,
+              version: eff.version,
+              reason,
+              reversedCreditEntryIds: [...(prev.creditEntryIds || [])],
+              originalReceiptId: prev.receiptId || null,
+            },
+          });
+          reversalEntryIds.push(e.entryId);
+        }
+        this.log('recon.creditReversed', {
+          reconLineId: line.reconLineId, channel: eff.channel, lineNo: eff.lineNo,
+          reason, amounts: prev.shares.map((s) => ({ subjectId: s.subjectId, amount: s.amount })),
+          reversalEntryIds,
+        });
+        line.posted = null;
+      }
+
+      if (desired && (!prev || prev.fingerprint !== desired.fingerprint)) {
+        const creditEntryIds = [];
+        for (const share of desired.shares) {
+          const e = this._addAccountEntry({
+            kind: 'RECON_CREDIT',
+            subjectId: share.subjectId,
+            signedAmount: share.amount,
+            at,
+            source: {
+              type: 'RECON_MATCHED_CASH',
+              reconLineId: line.reconLineId,
+              reconBatchId: eff.batchId || null,
+              channel: eff.channel,
+              lineNo: eff.lineNo,
+              version: eff.version,
+              externalRef: eff.externalRef,
+              receiptId: desired.receiptId,
+              attribution: share.attribution || 'RECEIPT_SUBJECT',
+              chargeId: share.chargeId || null,
+              billId: share.billId || null,
+              settlementId: share.settlementId || null,
+            },
+          });
+          creditEntryIds.push(e.entryId);
+        }
+        line.posted = {
+          fingerprint: desired.fingerprint,
+          shares: clone(desired.shares),
+          creditEntryIds,
+          receiptId: desired.receiptId,
+          postedAt: at,
+        };
+        this.log('recon.creditPosted', {
+          reconLineId: line.reconLineId, channel: eff.channel, lineNo: eff.lineNo,
+          receiptId: desired.receiptId,
+          shares: desired.shares.map((s) => ({ subjectId: s.subjectId, amount: s.amount })),
+          creditEntryIds,
+        });
+      }
+    }
+  }
+
+  presentReconLine(line) {
+    const eff = line.current;
+    const match = this._matchReconRow(eff);
+    let attribution = [];
+    if (match.matchStatus === MATCH_MATCHED && eff.direction === RECON_PAYMENT) {
+      const receipt = this._cashReceiptIndex()
+        .get(`${eff.channel}::${RECON_PAYMENT}::${eff.externalRef}`) || null;
+      attribution = this._attributionForReceipt(receipt);
+    }
+    const exclusionReason = match.matchStatus === MATCH_MATCHED &&
+      eff.direction === RECON_PAYMENT && attribution.length === 0
+      ? (match.receipt && match.receipt.late ? 'LATE_CASH_REFUNDED' : 'NO_ATTRIBUTABLE_SUBJECT')
+      : null;
+    return {
+      reconLineId: line.reconLineId,
+      channel: eff.channel,
+      lineNo: eff.lineNo,
+      version: eff.version,
+      direction: eff.direction,
+      externalRef: eff.externalRef,
+      amount: eff.amount,
+      action: eff.action,
+      status: eff.status,
+      effective: eff.status === RECON_ROW_ACTIVE,
+      updatedAt: eff.updatedAt,
+      batchId: eff.batchId || null,
+      matchStatus: match.matchStatus,
+      matched: match.matchStatus === MATCH_MATCHED,
+      receipt: match.receipt,
+      receiptAmount: match.receiptAmount,
+      amountDifference: match.amountDifference,
+      attribution,
+      allocatable: eff.status === RECON_ROW_ACTIVE &&
+        eff.direction === RECON_PAYMENT &&
+        match.matchStatus === MATCH_MATCHED &&
+        attribution.length > 0,
+      exclusionReason,
+      posted: line.posted ? {
+        postedAt: line.posted.postedAt,
+        receiptId: line.posted.receiptId,
+        creditEntryIds: [...line.posted.creditEntryIds],
+        shares: clone(line.posted.shares),
+      } : null,
+      versionHistory: line.history.map((h) => ({
+        version: h.version,
+        direction: h.direction,
+        externalRef: h.externalRef,
+        amount: h.amount,
+        action: h.action,
+        status: h.status,
+        batchId: h.batchId || null,
+        recordedAt: h.recordedAt,
+      })),
+    };
+  }
+
+  getReconLine(id) {
+    const line = [...this.reconLines.values()].find((l) => l.reconLineId === id);
+    if (!line) throw notFound(`对账明细行不存在: ${id}`);
+    return line;
+  }
+
+  listReconLines(filter = {}) {
+    const at = this.at(filter.asOf, 'asOf');
+    this._reconcileAndPost(at);
+    let items = [...this.reconLines.values()]
+      .sort((a, b) => a._seq - b._seq)
+      .map((l) => this.presentReconLine(l));
+    if (filter.channel) items = items.filter((x) => x.channel === filter.channel);
+    if (filter.direction) items = items.filter((x) => x.direction === filter.direction);
+    if (filter.matchStatus) items = items.filter((x) => x.matchStatus === filter.matchStatus);
+    if (filter.status) items = items.filter((x) => x.status === filter.status);
+    if (filter.externalRef) items = items.filter((x) => x.externalRef === filter.externalRef);
+    if (filter.lineNo !== undefined && filter.lineNo !== null && filter.lineNo !== '') {
+      items = items.filter((x) => String(x.lineNo) === String(filter.lineNo));
+    }
+    const active = items.filter((x) => x.effective);
+    const summary = {
+      totalLines: items.length,
+      activeLines: active.length,
+      byMatchStatus: { [MATCH_MATCHED]: 0, [MATCH_NO_RECEIPT]: 0, [MATCH_AMOUNT_MISMATCH]: 0 },
+      activeAmountByDirection: { [RECON_PAYMENT]: 0, [RECON_REFUND]: 0 },
+      allocatablePaymentAmount: 0,
+    };
+    for (const x of active) {
+      summary.byMatchStatus[x.matchStatus] = (summary.byMatchStatus[x.matchStatus] || 0) + 1;
+      summary.activeAmountByDirection[x.direction] += x.amount;
+      if (x.allocatable) summary.allocatablePaymentAmount += x.amount;
+    }
+    return { items, summary, effectiveNow: at };
+  }
+
+  presentReconBatch(batch) {
+    const index = this._cashReceiptIndex();
+    return {
+      reconBatchId: batch.reconBatchId,
+      batchNo: batch.batchNo,
+      operator: batch.operator,
+      channel: batch.channel,
+      status: batch.status,
+      submittedAt: batch.submittedAt,
+      receivedAt: batch.receivedAt,
+      rowCount: batch.rowCount,
+      rows: batch.rows.map((r) => {
+        const m = this._matchContent(r, index);
+        return {
+          ...r,
+          outcome: r.outcome,
+          matchStatus: m.matchStatus,
+          receiptId: m.receipt ? m.receipt.receiptId : null,
+          receiptAmount: m.receiptAmount,
+          amountDifference: m.amountDifference,
+        };
+      }),
+    };
+  }
+
+  listReconBatches() {
+    return [...this.reconBatches.values()]
+      .sort((a, b) => a._seq - b._seq)
+      .map((b) => this.presentReconBatch(b));
+  }
+
+  getReconBatch(id) {
+    const b = this.reconBatches.get(id) || this.reconBatchByNo.get(id);
+    if (!b) throw notFound(`对账批次不存在: ${id}`);
+    return this.presentReconBatch(b);
+  }
+
+  _presentAccountEntry(e) {
+    return clone(e);
+  }
+
+  /**
+   * 主体结算账户视图。余额恒等于全部账户条目带符号和：
+   *   余额 = 对账入账 - 更正撤回 - 退款扣减 - 在途占用(HELD) - 已划成功 + 失败解除
+   * 其中成功行的 HOLD 条目保留（资金已离开平台），失败行追加 RELEASE 冲回，
+   * 因而恒等化简为：余额 = 入账净额 - 在途金额 - 已划金额。
+   * pendingDeduction = max(0, -余额)，由后续入账冲抵。
+   */
+  _subjectAccountView(subjectId, asOf) {
+    this.getSubject(subjectId);
+    const at = this.at(asOf, 'asOf');
+    this._reconcileAndPost(at);
+    const entries = this.accountEntries.filter((e) => e.subjectId === subjectId);
+    const gross = {
+      creditedAmount: 0,
+      reversalAmount: 0,
+      refundDebitedAmount: 0,
+      payoutHoldAmount: 0,
+      payoutReleaseAmount: 0,
+    };
+    for (const e of entries) {
+      if (e.kind === 'RECON_CREDIT') gross.creditedAmount += e.signedAmount;
+      else if (e.kind === 'RECON_REVERSAL') gross.reversalAmount += e.amount;
+      else if (e.kind === 'REFUND_DEBIT') gross.refundDebitedAmount += e.amount;
+      else if (e.kind === 'PAYOUT_HOLD') gross.payoutHoldAmount += e.amount;
+      else if (e.kind === 'PAYOUT_RELEASE') gross.payoutReleaseAmount += e.amount;
+    }
+    const payoutLines = [];
+    let inTransitAmount = 0;
+    let paidAmount = 0;
+    let failedAmount = 0;
+    for (const b of this.payoutBatches.values()) {
+      for (const it of b.items) {
+        if (it.subjectId !== subjectId) continue;
+        payoutLines.push(this._presentPayoutLine(b, it));
+        if (it.status === PAYOUT_HELD) inTransitAmount += it.amount;
+        else if (it.status === PAYOUT_SUCCESS) paidAmount += it.amount;
+        else if (it.status === PAYOUT_FAILED) failedAmount += it.amount;
+      }
+    }
+    const ledgerBalanceAmount = entries.reduce((acc, e) => acc + e.signedAmount, 0);
+    return {
+      subjectId,
+      subjectSnapshot: this.subjectSnapshot(subjectId),
+      currency: 'CNY',
+      asOf: at,
+      creditedAmount: gross.creditedAmount,
+      reversalAmount: gross.reversalAmount,
+      refundDebitedAmount: gross.refundDebitedAmount,
+      payoutHoldAmount: gross.payoutHoldAmount,
+      payoutReleaseAmount: gross.payoutReleaseAmount,
+      inTransitAmount,
+      paidAmount,
+      failedAmount,
+      ledgerBalanceAmount,
+      availableAmount: Math.max(0, ledgerBalanceAmount),
+      pendingDeductionAmount: Math.max(0, -ledgerBalanceAmount),
+      entries: entries.map((e) => this._presentAccountEntry(e)),
+      payoutLines,
+      note: '可划款额=当前账户余额（已扣除在途占用与已划金额，负时显示 0）；待抵扣额=余额为负的缺口，由后续对账入账冲抵。退款在发生时即扣减，渠道退款对账不重复扣。',
+    };
+  }
+
+  listSettlementAccounts(asOf) {
+    const ids = new Set([...this.subjects.keys()]);
+    for (const e of this.accountEntries) ids.add(e.subjectId);
+    for (const b of this.payoutBatches.values()) {
+      for (const it of b.items) ids.add(it.subjectId);
+    }
+    return [...ids].map((id) => this._subjectAccountView(id, asOf));
+  }
+
+  _presentPayoutLine(batch, item) {
+    return {
+      payoutBatchId: batch.payoutBatchId,
+      batchNo: batch.batchNo,
+      lineNo: item.lineNo,
+      subjectId: item.subjectId,
+      subjectSnapshot: this.subjectSnapshot(item.subjectId),
+      amount: item.amount,
+      status: item.status,
+      result: item.status === PAYOUT_HELD ? null : item.status,
+      channelSerial: item.channelSerial,
+      reason: item.reason,
+      reportedAt: item.reportedAt,
+      paidAt: item.paidAt,
+      holdEntryId: item.holdEntryId,
+      releaseEntryId: item.releaseEntryId || null,
+    };
+  }
+
+  presentPayoutBatch(batch) {
+    const lines = batch.items.map((it) => this._presentPayoutLine(batch, it));
+    const summary = {
+      lineCount: lines.length,
+      heldCount: lines.filter((l) => l.status === PAYOUT_HELD).length,
+      successCount: lines.filter((l) => l.status === PAYOUT_SUCCESS).length,
+      failedCount: lines.filter((l) => l.status === PAYOUT_FAILED).length,
+      totalAmount: batch.totalAmount,
+      heldAmount: lines.filter((l) => l.status === PAYOUT_HELD).reduce((a, l) => a + l.amount, 0),
+      successAmount: lines.filter((l) => l.status === PAYOUT_SUCCESS).reduce((a, l) => a + l.amount, 0),
+      failedAmount: lines.filter((l) => l.status === PAYOUT_FAILED).reduce((a, l) => a + l.amount, 0),
+    };
+    return {
+      payoutBatchId: batch.payoutBatchId,
+      batchNo: batch.batchNo,
+      operator: batch.operator,
+      status: batch.status,
+      createdAt: batch.createdAt,
+      issuedAt: batch.issuedAt,
+      completedAt: batch.completedAt,
+      totalAmount: batch.totalAmount,
+      lines,
+      summary,
+      note: '批次整批校验、整批发出并逐行占用；渠道可按行乱序回报；成功计实付，失败解除占用。',
+    };
+  }
+
+  getPayoutBatch(id) {
+    const b = this.payoutBatches.get(id) || this.payoutBatchByNo.get(id);
+    if (!b) throw notFound(`划款批次不存在: ${id}`);
+    return b;
+  }
+
+  listPayoutBatches(filter = {}) {
+    let items = [...this.payoutBatches.values()].sort((a, b) => a._seq - b._seq);
+    if (filter.batchNo) items = items.filter((b) => b.batchNo === filter.batchNo || b.payoutBatchId === filter.batchNo);
+    if (filter.status) items = items.filter((b) => b.status === filter.status);
+    if (filter.subjectId) items = items.filter((b) => b.items.some((it) => it.subjectId === filter.subjectId));
+    if (filter.lineStatus) items = items.filter((b) => b.items.some((it) => it.status === filter.lineStatus));
+    return items.map((b) => this.presentPayoutBatch(b));
+  }
+
+  /**
+   * 财务提交划款批次：batchNo 幂等；每个主体一行且不可重复；
+   * 全部行都能从各自账户余额扣留时才整批发出并写 PAYOUT_HOLD 占用。
+   */
+  createPayoutBatch(body = {}) {
+    const batchNo = reqStr(body, 'batchNo');
+    const operator = optStr(body, 'operator') || 'finance';
+    const asOf = this.at(body.asOf);
+    const rawLines = body.lines ?? body.items ?? body.rows;
+    if (!Array.isArray(rawLines) || rawLines.length === 0) {
+      throw bad('划款批次必须包含非空数组 lines，每行 { subjectId, amount }（可带 lineNo）');
+    }
+    this._reconcileAndPost(asOf);
+
+    const lines = rawLines.map((raw, i) => {
+      if (!raw || typeof raw !== 'object') throw bad(`lines[${i}] 必须是 {subjectId, amount} 对象`);
+      const subjectId = reqStr(raw, 'subjectId');
+      this.getSubject(subjectId);
+      const amount = reqInt(raw, 'amount', { min: 1 });
+      let lineNo = raw.lineNo ?? raw.line ?? raw.id ?? `L${i + 1}`;
+      if (typeof lineNo === 'number') {
+        if (!Number.isSafeInteger(lineNo) || lineNo < 1) throw bad(`lines[${i}].lineNo 必须是正整数或非空字符串`);
+        lineNo = String(lineNo);
+      } else if (isNonEmptyString(lineNo)) {
+        lineNo = lineNo.trim();
+      } else {
+        throw bad(`lines[${i}].lineNo 必须是非空字符串`);
+      }
+      return { lineNo, subjectId, amount };
+    });
+    const lineNoSeen = new Set();
+    const subjectSeen = new Set();
+    for (const l of lines) {
+      if (lineNoSeen.has(l.lineNo)) throw bad(`划款批次内行号重复: ${l.lineNo}`);
+      lineNoSeen.add(l.lineNo);
+      if (subjectSeen.has(l.subjectId)) {
+        throw bad(`划款批次内同一结算主体只能有一行: ${l.subjectId}`);
+      }
+      subjectSeen.add(l.subjectId);
+    }
+    const sig = JSON.stringify(lines.map((l) => [l.lineNo, l.subjectId, l.amount]));
+
+    // 同批次号重送：同内容返回原批（不重复占用），换内容冲突
+    const existing = this.payoutBatchByNo.get(batchNo);
+    if (existing) {
+      if (existing.sig !== sig) {
+        throw conflict('PAYOUT_BATCH_NO_CONFLICT', `划款批次号 ${batchNo} 已提交过不同的主体/金额明细`, { batchNo });
+      }
+      return { replayed: true, payoutBatch: this.presentPayoutBatch(existing) };
+    }
+
+    // 全量余额校验：任一主体不足 → 整批拒绝，不写批次、不占用
+    const shortages = [];
+    const balances = new Map();
+    for (const l of lines) {
+      const view = this._subjectAccountView(l.subjectId, asOf);
+      balances.set(l.subjectId, view.ledgerBalanceAmount);
+      if (l.amount > view.ledgerBalanceAmount) {
+        shortages.push({
+          lineNo: l.lineNo,
+          subjectId: l.subjectId,
+          requestedAmount: l.amount,
+          ledgerBalanceAmount: view.ledgerBalanceAmount,
+          availableAmount: view.availableAmount,
+          pendingDeductionAmount: view.pendingDeductionAmount,
+        });
+      }
+    }
+    if (shortages.length > 0) {
+      throw conflict('PAYOUT_INSUFFICIENT_AVAILABLE',
+        '批次中存在主体可划款余额不足；整批未发出、未占用任何金额（不能部分发出）',
+        { shortages });
+    }
+
+    const payoutBatchId = this.nextId('pob_', 4);
+    const items = lines.map((l) => ({
+      lineNo: l.lineNo,
+      subjectId: l.subjectId,
+      amount: l.amount,
+      status: PAYOUT_HELD,
+      channelSerial: null,
+      reason: null,
+      reportedAt: null,
+      paidAt: null,
+      holdEntryId: null,
+      releaseEntryId: null,
+    }));
+    const batch = {
+      payoutBatchId,
+      batchNo,
+      operator,
+      status: 'ISSUED',
+      createdAt: asOf,
+      issuedAt: asOf,
+      completedAt: null,
+      totalAmount: lines.reduce((a, l) => a + l.amount, 0),
+      items,
+      sig,
+      _seq: ++this.seq,
+    };
+    this.payoutBatches.set(payoutBatchId, batch);
+    this.payoutBatchByNo.set(batchNo, batch);
+    for (const it of items) {
+      const entry = this._addAccountEntry({
+        kind: 'PAYOUT_HOLD',
+        subjectId: it.subjectId,
+        signedAmount: -it.amount,
+        at: asOf,
+        source: {
+          type: 'PAYOUT_BATCH_HOLD',
+          payoutBatchId,
+          batchNo,
+          lineNo: it.lineNo,
+          operator,
+        },
+      });
+      it.holdEntryId = entry.entryId;
+    }
+    this.log('payout.batchIssued', {
+      payoutBatchId, batchNo, totalAmount: batch.totalAmount,
+      lines: lines.map((l) => ({ lineNo: l.lineNo, subjectId: l.subjectId, amount: l.amount })),
+    });
+    return { replayed: false, payoutBatch: this.presentPayoutBatch(batch) };
+  }
+
+  _normalizePayoutResult(v) {
+    if (v === undefined || v === null) throw bad('结果行缺少 result（SUCCESS 或 FAILED）');
+    const s = String(v).trim().toUpperCase();
+    if (['SUCCESS', 'SUCCEEDED', 'SUCCESSFUL', 'PAID', 'OK', '成功'].includes(s)) return PAYOUT_SUCCESS;
+    if (['FAILED', 'FAIL', 'FAILURE', 'REJECTED', 'ERROR', '失败'].includes(s)) return PAYOUT_FAILED;
+    throw bad(`划款结果只能是 SUCCESS 或 FAILED，收到: ${v}`);
+  }
+
+  /**
+   * 渠道按批次明细行分别/乱序回报最终结果。整份回报先校验后原子落账：
+   *  - 待处理行 → 应用 SUCCESS/FAILED；
+   *  - 已终态且同结果 → 幂等重放（FAILED 不会二次解除占用）；
+   *  - 已终态但异结果 → 409 冲突，整份回报零改动；
+   *  - 不检查主体当前余额：对账更正/退款导致余额转负也不得拒收结果。
+   */
+  reportPayoutResults(id, body = {}) {
+    const batch = this.getPayoutBatch(id);
+    const at = this.at(body.asOf ?? body.reportedAt, 'asOf');
+    const rawResults = body.results ?? body.items ?? body.reports ?? body.lines;
+    if (!Array.isArray(rawResults) || rawResults.length === 0) {
+      throw bad('结果回报必须包含非空数组 results，每行用 lineNo 或 subjectId 定位并给出 result');
+    }
+    this._reconcileAndPost(at);
+
+    const seen = new Set();
+    const plans = [];
+    for (let i = 0; i < rawResults.length; i += 1) {
+      const raw = rawResults[i];
+      if (!raw || typeof raw !== 'object') throw bad(`results[${i}] 必须是对象`);
+      const outcome = this._normalizePayoutResult(raw.result ?? raw.status ?? raw.outcome);
+      const lineNoRaw = raw.lineNo ?? raw.line;
+      const subjectId = optStr(raw, 'subjectId');
+      let item = null;
+      if (lineNoRaw !== undefined && lineNoRaw !== null && String(lineNoRaw).trim() !== '') {
+        const ln = typeof lineNoRaw === 'number' ? String(lineNoRaw) : String(lineNoRaw).trim();
+        item = batch.items.find((it) => it.lineNo === ln) || null;
+        if (subjectId && item && item.subjectId !== subjectId) {
+          throw bad(`results[${i}] 的 lineNo=${ln} 与 subjectId=${subjectId} 指向不同明细行`);
+        }
+      } else if (subjectId) {
+        item = batch.items.find((it) => it.subjectId === subjectId) || null;
+      }
+      if (!item) {
+        throw notFound(`划款批次 ${batch.payoutBatchId} 中找不到对应明细行`, {
+          payoutBatchId: batch.payoutBatchId, lineNo: lineNoRaw ?? null, subjectId: subjectId || null,
+        });
+      }
+      if (seen.has(item.lineNo)) throw bad(`同一份结果回报中明细行重复: ${item.lineNo}`);
+      seen.add(item.lineNo);
+
+      if (item.status === PAYOUT_HELD) {
+        plans.push({ item, outcome, mode: 'apply', raw });
+      } else if (item.status === outcome) {
+        plans.push({ item, outcome, mode: 'replay', raw });
+      } else {
+        throw conflict('PAYOUT_RESULT_CONFLICT',
+          `明细行 ${item.lineNo} 已回报最终结果 ${item.status}，不能再回报 ${outcome}（重复结果须一致重送）`,
+          { payoutBatchId: batch.payoutBatchId, lineNo: item.lineNo, currentResult: item.status, incomingResult: outcome });
+      }
+    }
+
+    const applied = [];
+    const replayed = [];
+    for (const plan of plans) {
+      const { item, outcome, mode, raw } = plan;
+      if (mode === 'replay') {
+        replayed.push({ lineNo: item.lineNo, subjectId: item.subjectId, result: item.status });
+        continue;
+      }
+      item.reportedAt = at;
+      if (outcome === PAYOUT_SUCCESS) {
+        item.status = PAYOUT_SUCCESS;
+        item.channelSerial = optStr(raw, 'channelSerial') ?? optStr(raw, 'serial') ?? optStr(raw, 'channelRef') ?? null;
+        item.reason = null;
+        item.paidAt = raw.paidAt !== undefined && raw.paidAt !== null ? this.at(raw.paidAt, 'paidAt') : at;
+      } else {
+        item.status = PAYOUT_FAILED;
+        item.reason = optStr(raw, 'reason') ?? optStr(raw, 'message') ?? null;
+        const release = this._addAccountEntry({
+          kind: 'PAYOUT_RELEASE',
+          subjectId: item.subjectId,
+          signedAmount: item.amount,
+          at,
+          source: {
+            type: 'PAYOUT_RELEASE_ON_FAILED',
+            payoutBatchId: batch.payoutBatchId,
+            batchNo: batch.batchNo,
+            lineNo: item.lineNo,
+            holdEntryId: item.holdEntryId,
+            reason: item.reason,
+          },
+        });
+        item.releaseEntryId = release.entryId;
+      }
+      applied.push({ lineNo: item.lineNo, subjectId: item.subjectId, result: outcome, amount: item.amount });
+      this.log('payout.lineResult', {
+        payoutBatchId: batch.payoutBatchId, lineNo: item.lineNo,
+        subjectId: item.subjectId, result: outcome, amount: item.amount,
+      });
+    }
+    if (batch.items.every((it) => it.status !== PAYOUT_HELD)) {
+      batch.status = 'COMPLETED';
+      batch.completedAt = at;
+    }
+    return {
+      replayed: applied.length === 0,
+      payoutBatch: this.presentPayoutBatch(batch),
+      applied,
+      replayedResults: replayed,
+    };
+  }
+
   // -- 路由 ------------------------------------------------------------------
 
   handle(method, rawUrl, body = null) {
@@ -3557,6 +4631,70 @@ class Platform {
       return { status: 200, body: { replayed: out.replayed, ...out.settlement } };
     }
 
+    // -- 渠道对账 -------------------------------------------------------------
+    if (method === 'POST' && path === '/api/recon/batches') {
+      const out = this.submitReconBatch(body || {});
+      return { status: out.replayed ? 200 : 201, body: out };
+    }
+    if (method === 'GET' && path === '/api/recon/batches') {
+      return { status: 200, body: { items: this.listReconBatches() } };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/recon\/batches\/([^/]+)$/))) {
+      return { status: 200, body: this.getReconBatch(decodeURIComponent(m[1])) };
+    }
+    if (method === 'GET' && path === '/api/recon/lines') {
+      return {
+        status: 200,
+        body: this.listReconLines({
+          channel: qs('channel'),
+          direction: qs('direction'),
+          matchStatus: qs('matchStatus'),
+          status: qs('status'),
+          externalRef: qs('externalRef'),
+          lineNo: qs('lineNo'),
+          asOf: qs('asOf'),
+        }),
+      };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/recon\/lines\/([^/]+)$/))) {
+      const line = this.getReconLine(decodeURIComponent(m[1]));
+      this._reconcileAndPost(qs('asOf') ? this.at(qs('asOf'), 'asOf') : this.now());
+      return { status: 200, body: this.presentReconLine(line) };
+    }
+
+    // -- 主体结算账户（入账/扣减来源、在途、已划、可划款、待抵扣） -------------
+    if (method === 'GET' && path === '/api/settlement-accounts') {
+      return { status: 200, body: { items: this.listSettlementAccounts(qs('asOf')) } };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/settlement-accounts\/([^/]+)$/))) {
+      return { status: 200, body: this._subjectAccountView(decodeURIComponent(m[1]), qs('asOf')) };
+    }
+
+    // -- 模拟批次划款 ----------------------------------------------------------
+    if (method === 'POST' && path === '/api/payout-batches') {
+      const out = this.createPayoutBatch(body || {});
+      return { status: out.replayed ? 200 : 201, body: out };
+    }
+    if (method === 'GET' && path === '/api/payout-batches') {
+      return {
+        status: 200,
+        body: {
+          items: this.listPayoutBatches({
+            batchNo: qs('batchNo'),
+            status: qs('status'),
+            subjectId: qs('subjectId'),
+            lineStatus: qs('lineStatus'),
+          }),
+        },
+      };
+    }
+    if (method === 'POST' && (m = path.match(/^\/api\/payout-batches\/([^/]+)\/results$/))) {
+      return { status: 200, body: this.reportPayoutResults(decodeURIComponent(m[1]), body || {}) };
+    }
+    if (method === 'GET' && (m = path.match(/^\/api\/payout-batches\/([^/]+)$/))) {
+      return { status: 200, body: this.presentPayoutBatch(this.getPayoutBatch(decodeURIComponent(m[1]))) };
+    }
+
     // -- 排课 / 报名 / 停课补排 / 签到 操作 -----------------------------------
     if (method === 'POST' && path === '/api/sessions') {
       return { status: 201, body: this.createSession(body || {}) };
@@ -3686,6 +4824,43 @@ class Platform {
         query: ['GET /api/sessions', 'GET /api/sessions/:id', 'GET /api/enrollments', 'GET /api/enrollments/:id', 'GET /api/makeups', 'GET /api/rebook-batches'],
         refundLink: 'POST /api/charges/:chargeId/refund 成功后自动撤销该账款支持的全部待补/未签到报名；已有签到返回 409 REFUND_BLOCKED_BY_CHECKIN',
       },
+      reconPayout: {
+        description: '渠道对账明细（版本化、幂等、唯一流水）+ 主体结算账户 + 模拟批次划款；完整故事见 scripts/recon-payout-demo.js（npm run recon-demo）与 tests/recon-payout.test.js',
+        submitReconBatch: {
+          method: 'POST',
+          path: '/api/recon/batches',
+          body: {
+            batchNo: 'RECON-WX-0001',
+            channel: 'wechat',
+            asOf: '2026-12-02T10:00:00Z',
+            rows: [
+              { lineNo: 'L001', version: 1, direction: 'PAYMENT', externalRef: 'wx-xxx', amount: 20000 },
+              { lineNo: 'L002', version: 1, direction: 'REFUND', externalRef: 'wx-xxx-REFUND-REF-0001', amount: 20000 },
+            ],
+          },
+        },
+        queryReconLines: 'GET /api/recon/lines?matchStatus=NO_RECEIPT|AMOUNT_MISMATCH|MATCHED&channel=&direction=',
+        accounts: ['GET /api/settlement-accounts', 'GET /api/settlement-accounts/subj_old'],
+        createPayoutBatch: {
+          method: 'POST',
+          path: '/api/payout-batches',
+          body: {
+            batchNo: 'PAY-20261202-001',
+            operator: 'finance-wang',
+            asOf: '2026-12-02T11:00:00Z',
+            lines: [
+              { lineNo: 'P1', subjectId: 'subj_old', amount: 100000 },
+              { lineNo: 'P2', subjectId: 'subj_new', amount: 15000 },
+            ],
+          },
+        },
+        reportResults: {
+          method: 'POST',
+          path: '/api/payout-batches/pob_0001/results',
+          body: { results: [{ lineNo: 'P2', result: 'SUCCESS', channelSerial: 'bank-ok-1' }, { subjectId: 'subj_old', result: 'FAILED', reason: '账户名不符' }] },
+        },
+        queryPayouts: ['GET /api/payout-batches', 'GET /api/payout-batches/:id'],
+      },
     };
   }
 }
@@ -3733,7 +4908,13 @@ function createServer(platform = new Platform()) {
       send(out.status, out.body);
     } catch (err) {
       if (err instanceof ApiError) {
-        send(err.status, { error: { code: err.code, message: err.message } });
+        send(err.status, {
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        });
       } else {
         console.error(err);
         send(500, { error: { code: 'INTERNAL', message: '服务器内部错误' } });
